@@ -31,7 +31,9 @@ class Settings(BaseSettings):
     telegram_bot_username: str = ""  # without @, for deep links (t.me/<username>)
     # Gemini vision for suggesting defects from inspection photos (optional).
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    # Alias that Google keeps pointed at the current Flash-Lite model, so it
+    # won't 404 like a pinned version does once that version is retired.
+    gemini_model: str = "gemini-flash-lite-latest"
 
     @property
     def cors_origin_list(self) -> list[str]:
