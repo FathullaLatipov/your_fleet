@@ -1,7 +1,7 @@
 """Fleet / TMS endpoints for carriers: vehicles, maintenance schedules,
 per-truck expenses, PTI defects, and defect -> nearby-shop price options."""
 import uuid
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
@@ -14,15 +14,20 @@ from app.models import (
     BookingStatus,
     DefectStatus,
     DriverAssignment,
+    ExpenseCategory,
     FleetDriver,
     InspectionDefect,
     MaintenanceSchedule,
     OdometerReading,
+    PreTripInspection,
+    Trailer,
     User,
     UserRole,
     Vehicle,
     VehicleExpense,
     VehicleStatus,
+    WorkOrder,
+    WorkOrderStatus,
     utcnow,
 )
 from app.schemas import (
@@ -634,4 +639,190 @@ def fleet_analytics(user: User = Depends(fleet_user), db: Session = Depends(get_
             "created_at": b.created_at.isoformat(),
             "unit_number": units.get(b.vehicle_id) if b.vehicle_id else None,
         } for b in active_bookings[:6]],
+    }
+
+
+_PAPERS = (("Insurance", "insurance_expires_at"),
+           ("Annual inspection", "inspection_expires_at"),
+           ("Registration", "registration_expires_at"))
+
+_WO_STAGE_LABEL = {
+    WorkOrderStatus.APPROVED: "Approved",
+    WorkOrderStatus.IN_PROGRESS: "In progress",
+    WorkOrderStatus.READY: "Ready for pickup",
+}
+
+
+def _is_oil(title: str) -> bool:
+    t = (title or "").lower()
+    return "oil" in t or "lube" in t
+
+
+@router.get("/today")
+def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db)):
+    """Operational 'today' board: KPI tiles, the decisions waiting on the
+    owner, what's in the shop, this month's spend and papers expiring soon.
+    Every number is derived from real fleet data — nothing is placeholder."""
+    now = utcnow()
+    today_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
+    month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+
+    vehicles = db.execute(
+        select(Vehicle).where(Vehicle.owner_user_id == user.id)).scalars().all()
+    vids = [v.id for v in vehicles]
+    units = {v.id: v.unit_number for v in vehicles}
+    odos = {v.id: v.odometer_miles for v in vehicles}
+    on_road = [v for v in vehicles if v.status == VehicleStatus.ACTIVE]
+    trailers = db.execute(select(func.count()).select_from(Trailer)
+                          .where(Trailer.owner_user_id == user.id)).scalar() or 0
+
+    drivers = db.execute(select(FleetDriver).where(
+        FleetDriver.owner_user_id == user.id)).scalars().all()
+    driver_of = {d.assigned_vehicle_id: d.name for d in drivers if d.assigned_vehicle_id}
+
+    schedules: list[MaintenanceSchedule] = []
+    defects: list[InspectionDefect] = []
+    expenses: list[VehicleExpense] = []
+    inspected_today: set = set()
+    if vids:
+        schedules = db.execute(select(MaintenanceSchedule).where(
+            MaintenanceSchedule.vehicle_id.in_(vids))).scalars().all()
+        defects = db.execute(select(InspectionDefect).where(
+            InspectionDefect.vehicle_id.in_(vids),
+            InspectionDefect.status != DefectStatus.RESOLVED)).scalars().all()
+        expenses = db.execute(select(VehicleExpense).where(
+            VehicleExpense.vehicle_id.in_(vids),
+            VehicleExpense.incurred_at >= month_start)).scalars().all()
+        inspected_today = set(db.execute(select(PreTripInspection.vehicle_id).where(
+            PreTripInspection.owner_user_id == user.id,
+            PreTripInspection.performed_at >= today_start)).scalars())
+
+    work_orders = db.execute(select(WorkOrder).where(
+        WorkOrder.owner_user_id == user.id,
+        WorkOrder.status != WorkOrderStatus.CLOSED)).scalars().all()
+    active_bookings = db.execute(select(Booking).where(
+        Booking.driver_id == user.id,
+        Booking.status.in_(ACTIVE_BOOKING_STATUSES))).scalars().all()
+
+    needs: list[dict] = []
+
+    def row(unit_vid, title, detail, category, urgent, action, href, key):
+        needs.append({"id": key, "unit": units.get(unit_vid, ""),
+                      "driver": driver_of.get(unit_vid), "title": title,
+                      "detail": detail, "category": category, "urgent": urgent,
+                      "action": action, "href": href})
+
+    # --- Maintenance (oil-specific + general) ------------------------------
+    oil_overdue = oil_due_soon = 0
+    for s in schedules:
+        st = schedule_status(s, odos.get(s.vehicle_id))
+        if st["status"] not in ("overdue", "due_soon"):
+            continue
+        oil = _is_oil(s.title)
+        if oil:
+            if st["status"] == "overdue":
+                oil_overdue += 1
+            elif st["miles_left"] is None or st["miles_left"] <= 1000:
+                oil_due_soon += 1
+        detail = ("Overdue" if st["status"] == "overdue"
+                  else f"{int(st['miles_left'])} mi left" if st["miles_left"] is not None
+                  else f"{int(st['days_left'])} days left" if st["days_left"] is not None
+                  else "Due soon")
+        row(s.vehicle_id, s.title, detail, "oil" if oil else "fleet",
+            st["status"] == "overdue", "Log service",
+            f"/fleet/{s.vehicle_id}", f"sch-{s.id}")
+
+    # --- Documents: classify each truck, newest issues first --------------
+    docs_expired = docs_missing = dot_due_30d = dot_expired = 0
+    coming_up: list[dict] = []
+    for v in vehicles:
+        issues: list[str] = []
+        v_expired = v_missing = False
+        for label, attr in _PAPERS:
+            dt = getattr(v, attr)
+            if dt is None:
+                issues.append(f"No {label.lower()} on file")
+                v_missing = True
+            elif dt < now:
+                issues.append(f"{label} expired {dt.date().isoformat()}")
+                v_expired = True
+            elif (dt - now).days <= 30:
+                coming_up.append({"unit": units.get(v.id, ""), "title": label,
+                                  "days_left": (dt - now).days,
+                                  "due_date": dt.date().isoformat()})
+            if attr == "inspection_expires_at" and dt is not None:
+                if dt < now:
+                    dot_expired += 1
+                elif (dt - now).days <= 30:
+                    dot_due_30d += 1
+        if v_expired:
+            docs_expired += 1
+        elif v_missing:
+            docs_missing += 1
+        if issues:
+            row(v.id, "Papers expired" if v_expired else "Papers missing",
+                " · ".join(issues), "documents", v_expired,
+                "Renew paper" if v_expired else "Attach paper",
+                f"/fleet/{v.id}", f"doc-{v.id}")
+
+    # --- Work orders: what's in the shop + decisions ----------------------
+    in_shop: list[dict] = []
+    for wo in work_orders:
+        unit = units.get(wo.vehicle_id, "") if wo.vehicle_id else ""
+        if wo.status in _WO_STAGE_LABEL:
+            in_shop.append({"id": str(wo.id), "wo_number": wo.wo_number,
+                            "unit": unit, "shop_name": wo.shop_name,
+                            "stage": _WO_STAGE_LABEL[wo.status],
+                            "href": f"/work-orders/{wo.id}"})
+        if wo.status == WorkOrderStatus.QUOTE_RECEIVED:
+            row(wo.vehicle_id, f"Review quotes on WO-{wo.wo_number}",
+                "Repair is waiting on your decision", "shop", True, "Open",
+                f"/work-orders/{wo.id}", f"wo-{wo.id}")
+        elif wo.status == WorkOrderStatus.READY:
+            row(wo.vehicle_id, f"Close WO-{wo.wo_number}",
+                "Ready at the shop — upload the invoice", "shop", True, "Open",
+                f"/work-orders/{wo.id}", f"wo-{wo.id}")
+
+    # --- PTI / inspection defects -----------------------------------------
+    for d in sorted(defects, key=lambda x: x.reported_at, reverse=True)[:10]:
+        row(d.vehicle_id, f"Defect: {d.defect_type}",
+            "Major" if d.severity == "major" else "Reported on an inspection",
+            "pti", d.severity == "major", "Review",
+            f"/fleet/{d.vehicle_id}", f"def-{d.id}")
+
+    needs.sort(key=lambda r: (not r["urgent"], r["title"]))
+
+    # --- This month's spend (maintenance vs fuel) -------------------------
+    maint_cents = sum(e.amount_cents for e in expenses if e.category != ExpenseCategory.FUEL)
+    fuel_cents = sum(e.amount_cents for e in expenses if e.category == ExpenseCategory.FUEL)
+
+    coming_up.sort(key=lambda c: c["days_left"])
+
+    return {
+        "carrier_name": user.carrier_name or user.full_name,
+        "fleet": {"trucks": len(vehicles), "trailers": int(trailers)},
+        "tiles": {
+            "oil_overdue": oil_overdue,
+            "oil_due_soon": oil_due_soon,
+            "pti_unresolved": len(defects),
+            "pti_major": sum(1 for d in defects if d.severity == "major"),
+            "walkarounds_missing": sum(1 for v in on_road if v.id not in inspected_today),
+            "walkarounds_total": len(on_road),
+            "requests_open": len(active_bookings),
+            "docs_holding": docs_expired + docs_missing,
+            "docs_expired": docs_expired,
+            "docs_missing": docs_missing,
+            "in_shop_now": sum(1 for v in vehicles if v.status == VehicleStatus.IN_REPAIR),
+            "dot_due_30d": dot_due_30d,
+            "dot_expired": dot_expired,
+        },
+        "needs_decision": needs[:25],
+        "in_shop": in_shop[:12],
+        "spend_month": {
+            "label": now.strftime("%B"),
+            "maintenance_cents": maint_cents,
+            "fuel_cents": fuel_cents,
+            "total_cents": maint_cents + fuel_cents,
+        },
+        "coming_up": coming_up[:6],
     }
