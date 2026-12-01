@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
+import { FleetToggle, StatTile, TableIcon } from "@/components/fleetTable";
 import { ImportDialog } from "@/components/ImportDialog";
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
@@ -34,49 +35,44 @@ interface Trailer {
   warnings: string[];
 }
 
-const TIRES_LABEL: Record<string, string> = {
-  good: "Tires: good", fair: "Tires: fair", replace_soon: "Tires: replace soon",
-};
-
-interface VehicleOpt {
-  id: string;
-  unit_number: string;
-}
+interface VehicleOpt { id: string; unit_number: string }
 
 const TRAILER_TYPES: [string, string][] = [
-  ["dry_van", "Dry van"],
-  ["reefer", "Reefer"],
-  ["flatbed", "Flatbed"],
-  ["step_deck", "Step deck"],
-  ["other", "Other"],
+  ["dry_van", "Dry van"], ["reefer", "Reefer"], ["flatbed", "Flatbed"],
+  ["step_deck", "Step deck"], ["other", "Other"],
 ];
 const TYPE_LABEL: Record<string, string> = Object.fromEntries(TRAILER_TYPES);
 
-const STATUS_BADGE: Record<string, [string, string]> = {
-  active: ["Active", "bg-pine-wash text-pine"],
-  in_repair: ["In repair", "bg-amber-wash text-amber-ink"],
-  inactive: ["Inactive", "bg-mist text-faint"],
-};
-
 const dateInput = (iso: string | null): string => (iso ? iso.slice(0, 10) : "");
 
-interface TrailerForm {
-  unit_number: string;
-  trailer_type: string;
-  year: string;
-  vin: string;
-  license_plate: string;
-  state: string;
-  inspection: string;
-  registration: string;
-  notes: string;
-  status: string;
-  assigned_vehicle_id: string;
-  ownership: string;
-  lease: string;        // monthly lease in dollars
-  tires: string;
+function dispatchLabel(t: Trailer): string {
+  const raw = t.dispatch_status || t.fleet_status;
+  if (raw) return raw.replace(/_/g, " ");
+  if (t.status === "in_repair") return "In shop";
+  if (t.status === "inactive") return "Inactive";
+  return "Active";
 }
 
+function statusDot(t: Trailer): string {
+  if (t.status === "in_repair") return "bg-amber";
+  if (t.status === "inactive") return "bg-steel/50";
+  return "bg-pine";
+}
+
+function inspectionCell(iso: string | null) {
+  if (!iso) return <span className="text-faint">—</span>;
+  const days = Math.round((new Date(iso).getTime() - Date.now()) / 86400000);
+  if (days < 0) return <span className="font-semibold text-danger">Expired</span>;
+  if (days <= 30) return <span className="font-semibold text-amber-ink">in {days}d</span>;
+  return <span className="text-steel tabular-nums">{iso.slice(0, 10)}</span>;
+}
+
+interface TrailerForm {
+  unit_number: string; trailer_type: string; year: string; vin: string;
+  license_plate: string; state: string; inspection: string; registration: string;
+  notes: string; status: string; assigned_vehicle_id: string; ownership: string;
+  lease: string; tires: string;
+}
 const emptyForm: TrailerForm = {
   unit_number: "", trailer_type: "dry_van", year: "", vin: "", license_plate: "",
   state: "", inspection: "", registration: "", notes: "", status: "active",
@@ -86,19 +82,19 @@ const emptyForm: TrailerForm = {
 function FormFields({
   f, setF, vehicles, idPrefix, withStatus,
 }: {
-  f: TrailerForm;
-  setF: (f: TrailerForm) => void;
-  vehicles: VehicleOpt[];
-  idPrefix: string;
-  withStatus: boolean;
+  f: TrailerForm; setF: (f: TrailerForm) => void; vehicles: VehicleOpt[];
+  idPrefix: string; withStatus: boolean;
 }) {
+  const text = (k: keyof TrailerForm, label: string, extra: Record<string, unknown> = {}) => (
+    <div>
+      <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-${k}`}>{label}</label>
+      <input id={`${idPrefix}-${k}`} className="field mt-1" value={f[k]}
+             onChange={(e) => setF({ ...f, [k]: e.target.value })} {...extra} />
+    </div>
+  );
   return (
     <>
-      <div>
-        <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-unit`}>Unit # *</label>
-        <input id={`${idPrefix}-unit`} required className="field mt-1" placeholder="T-12"
-               value={f.unit_number} onChange={(e) => setF({ ...f, unit_number: e.target.value })} />
-      </div>
+      {text("unit_number", "Unit # *", { required: true, placeholder: "T-12" })}
       <div>
         <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-type`}>Type</label>
         <select id={`${idPrefix}-type`} className="field mt-1" value={f.trailer_type}
@@ -106,26 +102,10 @@ function FormFields({
           {TRAILER_TYPES.map(([val, label]) => <option key={val} value={val}>{label}</option>)}
         </select>
       </div>
-      <div>
-        <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-year`}>Year</label>
-        <input id={`${idPrefix}-year`} className="field mt-1" inputMode="numeric" value={f.year}
-               onChange={(e) => setF({ ...f, year: e.target.value })} />
-      </div>
-      <div>
-        <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-vin`}>VIN</label>
-        <input id={`${idPrefix}-vin`} className="field mt-1" maxLength={17} value={f.vin}
-               onChange={(e) => setF({ ...f, vin: e.target.value })} />
-      </div>
-      <div>
-        <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-plate`}>Plate number</label>
-        <input id={`${idPrefix}-plate`} className="field mt-1" value={f.license_plate}
-               onChange={(e) => setF({ ...f, license_plate: e.target.value })} />
-      </div>
-      <div>
-        <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-state`}>State</label>
-        <input id={`${idPrefix}-state`} className="field mt-1" placeholder="Ohio" value={f.state}
-               onChange={(e) => setF({ ...f, state: e.target.value })} />
-      </div>
+      {text("year", "Year", { inputMode: "numeric" })}
+      {text("vin", "VIN", { maxLength: 17 })}
+      {text("license_plate", "Plate number")}
+      {text("state", "State", { placeholder: "Ohio" })}
       <div>
         <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-insp`}>Inspection expires</label>
         <input id={`${idPrefix}-insp`} type="date" className="field mt-1" value={f.inspection}
@@ -144,13 +124,7 @@ function FormFields({
           <option value="leased">Leased</option>
         </select>
       </div>
-      {f.ownership === "leased" && (
-        <div>
-          <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-lease`}>Lease, $/month</label>
-          <input id={`${idPrefix}-lease`} className="field mt-1" inputMode="decimal" placeholder="1150"
-                 value={f.lease} onChange={(e) => setF({ ...f, lease: e.target.value })} />
-        </div>
-      )}
+      {f.ownership === "leased" && text("lease", "Lease, $/month", { inputMode: "decimal", placeholder: "1150" })}
       <div>
         <label className="text-sm font-medium text-steel" htmlFor={`${idPrefix}-tires`}>Tires</label>
         <select id={`${idPrefix}-tires`} className="field mt-1" value={f.tires}
@@ -191,13 +165,12 @@ function FormFields({
   );
 }
 
+const COLSPAN = 11;
+
 function TrailerRow({
   t, vehicles, onChanged, onError,
 }: {
-  t: Trailer;
-  vehicles: VehicleOpt[];
-  onChanged: () => void;
-  onError: (msg: string) => void;
+  t: Trailer; vehicles: VehicleOpt[]; onChanged: () => void; onError: (m: string) => void;
 }) {
   const [edit, setEdit] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -205,17 +178,11 @@ function TrailerRow({
 
   function openEdit() {
     setF({
-      unit_number: t.unit_number,
-      trailer_type: t.trailer_type ?? "dry_van",
-      year: t.year != null ? String(t.year) : "",
-      vin: t.vin ?? "",
-      license_plate: t.license_plate ?? "",
-      state: t.state ?? "",
-      inspection: dateInput(t.inspection_expires_at),
-      registration: dateInput(t.registration_expires_at),
-      notes: t.notes ?? "",
-      status: t.status,
-      assigned_vehicle_id: t.assigned_vehicle_id ?? "",
+      unit_number: t.unit_number, trailer_type: t.trailer_type ?? "dry_van",
+      year: t.year != null ? String(t.year) : "", vin: t.vin ?? "",
+      license_plate: t.license_plate ?? "", state: t.state ?? "",
+      inspection: dateInput(t.inspection_expires_at), registration: dateInput(t.registration_expires_at),
+      notes: t.notes ?? "", status: t.status, assigned_vehicle_id: t.assigned_vehicle_id ?? "",
       ownership: t.ownership ?? "owned",
       lease: t.lease_cents_monthly != null ? String(t.lease_cents_monthly / 100) : "",
       tires: t.tires_condition ?? "",
@@ -230,20 +197,14 @@ function TrailerRow({
       await api(`/api/fleet/trailers/${t.id}`, {
         method: "PATCH",
         body: {
-          unit_number: f.unit_number.trim(),
-          trailer_type: f.trailer_type || null,
-          year: f.year ? Number(f.year) : null,
-          vin: f.vin || null,
-          license_plate: f.license_plate || null,
-          state: f.state || null,
+          unit_number: f.unit_number.trim(), trailer_type: f.trailer_type || null,
+          year: f.year ? Number(f.year) : null, vin: f.vin || null,
+          license_plate: f.license_plate || null, state: f.state || null,
           inspection_expires_at: f.inspection ? new Date(f.inspection).toISOString() : null,
           registration_expires_at: f.registration ? new Date(f.registration).toISOString() : null,
-          notes: f.notes || null,
-          status: f.status,
-          assigned_vehicle_id: f.assigned_vehicle_id || null,
-          ownership: f.ownership || null,
-          lease_cents_monthly:
-            f.ownership === "leased" && f.lease ? Math.round(Number(f.lease) * 100) : null,
+          notes: f.notes || null, status: f.status,
+          assigned_vehicle_id: f.assigned_vehicle_id || null, ownership: f.ownership || null,
+          lease_cents_monthly: f.ownership === "leased" && f.lease ? Math.round(Number(f.lease) * 100) : null,
           tires_condition: f.tires || null,
         },
       });
@@ -266,77 +227,65 @@ function TrailerRow({
     }
   }
 
-  const [sLabel, sCls] = STATUS_BADGE[t.status] ?? STATUS_BADGE.active;
-  const idLine = [
-    [t.make, t.model].filter(Boolean).join(" "),
-    t.year, t.vin && `VIN ${t.vin}`,
-    [t.license_plate, t.state].filter(Boolean).join(" · "),
-    t.mc_number,
-  ].filter(Boolean).join(" · ");
+  const docs = [t.inspection_expires_at, t.registration_expires_at].filter(Boolean).length;
 
   return (
-    <li className="py-3.5">
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-        <span className="rounded bg-mist px-2 py-0.5 text-sm font-bold text-steel">#{t.unit_number}</span>
-        <div className="min-w-0 flex-1">
-          <p className="font-semibold">{t.trailer_type ? TYPE_LABEL[t.trailer_type] ?? t.trailer_type : "Trailer"}</p>
-          <p className="mt-0.5 text-sm text-steel">{idLine || "—"}</p>
-        </div>
-        <span className={`rounded px-2 py-0.5 text-xs font-semibold ${sCls}`}>{sLabel}</span>
-        {t.dispatch_status && (
-          <span className="rounded bg-mist px-2 py-0.5 text-xs font-semibold text-steel">
-            {t.dispatch_status.replace(/_/g, " ")}
+    <>
+      <tr className="hover:bg-mist/50">
+        <td className="px-4 py-3">
+          <span className="font-bold text-pine">#{t.unit_number}</span>
+          <p className="mt-0.5 text-xs text-steel">{t.trailer_type ? TYPE_LABEL[t.trailer_type] ?? t.trailer_type : "Trailer"}</p>
+        </td>
+        <td className="px-4 py-3">
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-1 text-xs font-semibold">
+            <span className={`h-2 w-2 rounded-full ${statusDot(t)}`} aria-hidden />{dispatchLabel(t)}
           </span>
-        )}
-        {t.fleet_status && (
-          <span className="rounded bg-mist px-2 py-0.5 text-xs text-steel" title="Fleet status">
-            {t.fleet_status}
-          </span>
-        )}
-        {t.ownership === "leased" && (
-          <span className="rounded bg-mist px-2 py-0.5 text-xs font-semibold text-steel">
-            Leased{t.lease_cents_monthly != null && ` · $${Math.round(t.lease_cents_monthly / 100).toLocaleString()}/mo`}
-          </span>
-        )}
-        {t.tires_condition && (
-          <span className={`rounded px-2 py-0.5 text-xs font-semibold ${
-            t.tires_condition === "replace_soon" ? "bg-amber-wash text-amber-ink" : "bg-mist text-steel"
-          }`}>
-            {TIRES_LABEL[t.tires_condition]}
-          </span>
-        )}
-        <span className="text-sm text-steel">
-          {t.assigned_unit ? <>Hooked to <strong className="text-ink">#{t.assigned_unit}</strong></> : "Unassigned"}
-        </span>
-        <button className="btn-quiet !py-1.5 text-sm" onClick={() => (edit ? setEdit(false) : openEdit())}>
-          {edit ? "Cancel" : "Edit"}
-        </button>
-        <button className="btn-danger !py-1.5 text-sm" onClick={() => void remove()}>Delete</button>
-      </div>
-      {t.warnings.length > 0 && (
-        <div className="mt-2 flex flex-wrap gap-1.5">
-          {t.warnings.map((w) => (
-            <span key={w}
-                  className={`rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                    /expired/i.test(w) ? "bg-danger-wash text-danger" : "bg-amber-wash text-amber-ink"
-                  }`}>
-              {w}
-            </span>
-          ))}
-        </div>
-      )}
-      {!edit && t.notes && <p className="mt-2 rounded-lg bg-mist/70 p-3 text-sm text-steel">{t.notes}</p>}
+        </td>
+        <td className="px-4 py-3">{t.assigned_unit ? <span className="font-medium">#{t.assigned_unit}</span> : <span className="text-faint">—</span>}</td>
+        <td className="px-4 py-3 text-faint">—</td>
+        <td className="px-4 py-3 text-faint">Unknown</td>
+        <td className="px-4 py-3">{t.status === "in_repair" ? <span className="rounded-full bg-amber-wash px-2 py-0.5 text-xs font-semibold text-amber-ink">In shop</span> : <span className="text-faint">—</span>}</td>
+        <td className="px-4 py-3 text-faint">—</td>
+        <td className="px-4 py-3">{inspectionCell(t.inspection_expires_at)}</td>
+        <td className="px-4 py-3 text-faint">—</td>
+        <td className="px-4 py-3">
+          <span className={`rounded-full px-2 py-0.5 text-xs font-semibold tabular-nums ${docs === 0 ? "bg-amber-wash text-amber-ink" : "bg-mist text-steel"}`}>{docs}/2</span>
+        </td>
+        <td className="px-2 py-3 text-right">
+          <button onClick={() => (edit ? setEdit(false) : openEdit())} className="rounded px-2 py-1 text-xs font-semibold text-steel hover:bg-mist hover:text-ink">
+            {edit ? "Cancel" : "Edit"}
+          </button>
+          <button onClick={() => void remove()} className="rounded px-2 py-1 text-xs font-semibold text-danger hover:bg-danger-wash">Delete</button>
+        </td>
+      </tr>
       {edit && (
-        <form onSubmit={save}
-              className="mt-3 grid gap-3 rounded-lg border border-dashed border-line bg-mist/50 p-4 sm:grid-cols-3">
-          <FormFields f={f} setF={setF} vehicles={vehicles} idPrefix={`te-${t.id}`} withStatus />
-          <div className="sm:col-span-3">
-            <button className="btn" disabled={busy}>{busy ? "Saving…" : "Save trailer"}</button>
-          </div>
-        </form>
+        <tr className="bg-mist/40">
+          <td colSpan={COLSPAN} className="px-4 py-4">
+            <form onSubmit={save} className="grid gap-3 sm:grid-cols-3">
+              <FormFields f={f} setF={setF} vehicles={vehicles} idPrefix={`te-${t.id}`} withStatus />
+              <div className="sm:col-span-3">
+                <button className="btn" disabled={busy}>{busy ? "Saving…" : "Save trailer"}</button>
+              </div>
+            </form>
+          </td>
+        </tr>
       )}
-    </li>
+    </>
   );
+}
+
+type Tab = "all" | "in_use" | "yard" | "in_shop" | "out_of_service" | "inactive";
+
+function matchTab(t: Trailer, tab: Tab): boolean {
+  const d = (t.dispatch_status || t.fleet_status || "").toLowerCase();
+  switch (tab) {
+    case "all": return true;
+    case "in_use": return t.status === "active" && !!t.assigned_vehicle_id;
+    case "yard": return d.includes("yard");
+    case "in_shop": return t.status === "in_repair";
+    case "out_of_service": return d.includes("out of service") || d.includes("out_of_service");
+    case "inactive": return t.status === "inactive";
+  }
 }
 
 function TrailersInner() {
@@ -349,18 +298,40 @@ function TrailersInner() {
   const [showImport, setShowImport] = useState(false);
   const [form, setForm] = useState<TrailerForm>(emptyForm);
   const [busy, setBusy] = useState(false);
+  const [tab, setTab] = useState<Tab>("all");
+  const [q, setQ] = useState("");
 
   const load = useCallback(() => {
     setError(null);
     api<Trailer[]>("/api/fleet/trailers").then(setTrailers)
       .catch((e) => setError(e instanceof Error ? e.message : "Failed to load"));
   }, []);
-
   useEffect(() => {
     if (!user) return;
     load();
     api<VehicleOpt[]>("/api/fleet/vehicles").then(setVehicles).catch(() => {});
   }, [user, load]);
+
+  const stats = useMemo(() => {
+    const ts = trailers ?? [];
+    const d = (t: Trailer) => (t.dispatch_status || t.fleet_status || "").toLowerCase();
+    return {
+      total: ts.length,
+      not_paired: ts.filter((t) => !t.assigned_vehicle_id).length,
+      dropped: ts.filter((t) => d(t).includes("drop")).length,
+      inactive: ts.filter((t) => t.status === "inactive").length,
+      in_shop: ts.filter((t) => t.status === "in_repair").length,
+      paperwork: ts.filter((t) => t.warnings.length > 0).length,
+    };
+  }, [trailers]);
+
+  const rows = useMemo(() => {
+    let ts = (trailers ?? []).filter((t) => matchTab(t, tab));
+    const term = q.trim().toLowerCase();
+    if (term) ts = ts.filter((t) => [t.unit_number, t.assigned_unit, t.vin, t.trailer_type]
+      .some((x) => (x ?? "").toLowerCase().includes(term)));
+    return ts;
+  }, [trailers, tab, q]);
 
   async function addTrailer(e: React.FormEvent) {
     e.preventDefault();
@@ -370,19 +341,14 @@ function TrailersInner() {
       await api("/api/fleet/trailers", {
         method: "POST",
         body: {
-          unit_number: form.unit_number.trim(),
-          trailer_type: form.trailer_type || null,
-          year: form.year ? Number(form.year) : null,
-          vin: form.vin || null,
-          license_plate: form.license_plate || null,
-          state: form.state || null,
+          unit_number: form.unit_number.trim(), trailer_type: form.trailer_type || null,
+          year: form.year ? Number(form.year) : null, vin: form.vin || null,
+          license_plate: form.license_plate || null, state: form.state || null,
           inspection_expires_at: form.inspection ? new Date(form.inspection).toISOString() : null,
           registration_expires_at: form.registration ? new Date(form.registration).toISOString() : null,
           ownership: form.ownership || null,
-          lease_cents_monthly:
-            form.ownership === "leased" && form.lease ? Math.round(Number(form.lease) * 100) : null,
-          tires_condition: form.tires || null,
-          notes: form.notes || null,
+          lease_cents_monthly: form.ownership === "leased" && form.lease ? Math.round(Number(form.lease) * 100) : null,
+          tires_condition: form.tires || null, notes: form.notes || null,
         },
       });
       setForm(emptyForm);
@@ -397,7 +363,7 @@ function TrailersInner() {
 
   if (error && trailers === null) {
     return (
-      <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
+      <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
         <div className="card p-6">
           <p className="font-semibold">Couldn&apos;t load your trailers.</p>
           <p className="mt-1 text-sm text-steel">The fleet service didn&apos;t respond. ({error})</p>
@@ -408,54 +374,102 @@ function TrailersInner() {
   }
   if (trailers === null) return <Loader />;
 
+  const TABS: [Tab, string][] = [
+    ["all", "All"], ["in_use", "In use"], ["yard", "Yard"],
+    ["in_shop", "In shop"], ["out_of_service", "Out of service"], ["inactive", "Inactive"],
+  ];
+
   return (
-    <div className="mx-auto max-w-5xl px-4 py-6 sm:px-6">
-      <section className="card p-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-lg font-bold">Trailers</h2>
-            <p className="mt-0.5 text-sm text-steel">
-              {trailers.length} trailer{trailers.length === 1 ? "" : "s"} — inspections, registrations
-              and which truck each one is hooked to.
-            </p>
-          </div>
-          <div className="flex gap-2">
-            <button className="btn-quiet !py-2 text-sm" onClick={() => setShowImport(true)}>
-              Import from Excel
-            </button>
-            <button className="btn !py-2 text-sm" onClick={() => setAddOpen(!addOpen)}>
-              {addOpen ? "Close" : "+ Add trailer"}
-            </button>
-          </div>
+    <div className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h2 className="display text-2xl font-bold">Trailers</h2>
+        <div className="flex items-center gap-2">
+          <FleetToggle active="trailers" trailers={stats.total} />
+          <button className="btn-quiet !py-2 text-sm" onClick={() => setShowImport(true)}>Import</button>
+          <button className="btn !py-2 text-sm" onClick={() => setAddOpen(!addOpen)}>
+            {addOpen ? "Close" : "+ Add trailer"}
+          </button>
         </div>
-        {showImport && (
-          <ImportDialog kind="trailers" onClose={() => setShowImport(false)} onImported={load} />
-        )}
+      </div>
 
-        {addOpen && (
-          <form onSubmit={addTrailer}
-                className="mt-4 grid gap-3 rounded-lg border border-dashed border-line bg-mist/50 p-4 sm:grid-cols-3">
-            <FormFields f={form} setF={setForm} vehicles={vehicles} idPrefix="ta" withStatus={false} />
-            <div className="sm:col-span-3">
-              <button className="btn" disabled={busy}>{busy ? "Adding…" : "Add trailer"}</button>
-            </div>
-          </form>
-        )}
+      {/* KPI tiles */}
+      <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
+        <StatTile label="Trailers" value={stats.total} icon="trailer" />
+        <StatTile label="Not paired" value={stats.not_paired} icon="link" />
+        <StatTile label="Dropped" value={stats.dropped} icon="map" />
+        <StatTile label="Inactive" value={stats.inactive} icon="archive" />
+        <StatTile label="In shop" value={stats.in_shop} icon="wrench" />
+        <StatTile label="Paperwork expiring" value={stats.paperwork} icon="doc" tone={stats.paperwork > 0 ? "amber" : undefined} />
+      </div>
 
-        {actionErr && <p className="mt-3 text-sm font-medium text-danger">{actionErr}</p>}
+      {showImport && <ImportDialog kind="trailers" onClose={() => setShowImport(false)} onImported={load} />}
 
-        {trailers.length === 0 && !addOpen ? (
-          <p className="mt-4 rounded-lg border border-dashed border-line bg-mist/50 px-4 py-6 text-center text-sm text-steel">
-            No trailers yet — add your dry vans, reefers and flatbeds to track inspections and assignments.
+      {addOpen && (
+        <form onSubmit={addTrailer} className="mt-4 grid gap-3 card p-5 sm:grid-cols-3">
+          <FormFields f={form} setF={setForm} vehicles={vehicles} idPrefix="ta" withStatus={false} />
+          <div className="sm:col-span-3">
+            <button className="btn" disabled={busy}>{busy ? "Adding…" : "Add trailer"}</button>
+          </div>
+        </form>
+      )}
+      {actionErr && <p className="mt-3 text-sm font-medium text-danger">{actionErr}</p>}
+
+      {/* Tabs + search */}
+      <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-1">
+          {TABS.map(([k, label]) => {
+            const n = (trailers ?? []).filter((t) => matchTab(t, k)).length;
+            return (
+              <button key={k} onClick={() => setTab(k)}
+                      className={`rounded-lg px-3 py-1.5 text-sm font-semibold transition-colors ${
+                        tab === k ? "bg-charcoal text-white" : "text-steel hover:bg-mist hover:text-ink"}`}>
+                {label} <span className="tabular-nums opacity-70">{n}</span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="relative">
+          <TableIcon name="search" className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-faint" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search…"
+                 className="field !py-2 !pl-9 text-sm sm:w-64" />
+        </div>
+      </div>
+
+      {/* Table */}
+      {rows.length === 0 ? (
+        <div className="mt-4 card p-10 text-center">
+          <p className="font-semibold">{stats.total === 0 ? "No trailers yet." : "No trailers match."}</p>
+          <p className="mt-1 text-sm text-steel">
+            {stats.total === 0 ? "Add your dry vans, reefers and flatbeds to track inspections and assignments." : "Try another tab or search."}
           </p>
-        ) : (
-          <ul className="mt-4 divide-y divide-line/70">
-            {trailers.map((t) => (
-              <TrailerRow key={t.id} t={t} vehicles={vehicles} onChanged={load} onError={setActionErr} />
-            ))}
-          </ul>
-        )}
-      </section>
+        </div>
+      ) : (
+        <div className="mt-4 overflow-x-auto rounded-xl border border-line bg-panel">
+          <table className="w-full min-w-[60rem] text-sm">
+            <thead>
+              <tr className="border-b border-line text-left text-[11px] uppercase tracking-wide text-faint">
+                <th className="px-4 py-2.5 font-semibold">Unit</th>
+                <th className="px-4 py-2.5 font-semibold">Status</th>
+                <th className="px-4 py-2.5 font-semibold">Paired truck</th>
+                <th className="px-4 py-2.5 font-semibold">Driver</th>
+                <th className="px-4 py-2.5 font-semibold">Location</th>
+                <th className="px-4 py-2.5 font-semibold">Repair</th>
+                <th className="px-4 py-2.5 font-semibold">Defects</th>
+                <th className="px-4 py-2.5 font-semibold">Annual inspection</th>
+                <th className="px-4 py-2.5 font-semibold">Insurance</th>
+                <th className="px-4 py-2.5 font-semibold">Documents</th>
+                <th className="px-2 py-2.5" />
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-line">
+              {rows.map((t) => (
+                <TrailerRow key={t.id} t={t} vehicles={vehicles} onChanged={load} onError={setActionErr} />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
