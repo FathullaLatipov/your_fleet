@@ -143,7 +143,7 @@ def confirm_pti_item(pti_id: uuid.UUID, item_key: str, owner: User = Depends(fle
     flag_modified(pti, "items")
     if pti.vehicle_id is not None:
         db.add(InspectionDefect(
-            vehicle_id=pti.vehicle_id, source="telegram_pti",
+            vehicle_id=pti.vehicle_id, source="telegram_pti", pti_id=pti.id,
             defect_type=(it.get("label") or item_key)[:64],
             comment=it.get("note") or None, severity=severity))
     db.commit()

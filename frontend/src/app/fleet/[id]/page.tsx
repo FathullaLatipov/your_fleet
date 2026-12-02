@@ -1301,6 +1301,12 @@ function VehicleInner() {
                           </button>
                         </div>
                       )}
+                      {def.pti_id && (
+                        <Link href={`/pti?id=${def.pti_id}`}
+                              className="mt-2 mr-4 inline-block text-sm font-medium text-pine hover:underline">
+                          View inspection →
+                        </Link>
+                      )}
                       {def.booking_id && (
                         <Link href={`/bookings/${def.booking_id}`}
                               className="mt-2 inline-block text-sm font-medium text-pine hover:underline">

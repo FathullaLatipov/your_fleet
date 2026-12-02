@@ -365,7 +365,7 @@ async def submit(background: BackgroundTasks,
     if vehicle is not None:
         for d in defects:
             db.add(InspectionDefect(
-                vehicle_id=vehicle.id, source="telegram_pti",
+                vehicle_id=vehicle.id, source="telegram_pti", pti_id=pti.id,
                 defect_type=d["label"][:64], comment=d.get("note") or None, severity="major"))
     if ctx.token is not None:
         ctx.token.used_at = utcnow()  # one-time: spend the link

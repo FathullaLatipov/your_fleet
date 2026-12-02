@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
 import { Loader } from "@/components/Loader";
@@ -37,10 +37,18 @@ function fmt(iso: string) {
     { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
 }
 
-function PtiCard({ p, reload }: { p: Pti; reload: () => void }) {
+function PtiCard({ p, reload, autoOpen }: { p: Pti; reload: () => void; autoOpen: boolean }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
   const aiCount = p.items.filter((i) => i.ai?.defect).length;
+
+  // Opened from a truck's PTI-defect link (/pti?id=…): expand and scroll to it.
+  useEffect(() => {
+    if (!autoOpen) return;
+    queueMicrotask(() => setOpen(true));
+    ref.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [autoOpen]);
 
   const act = async (key: string, action: "confirm" | "dismiss") => {
     setBusy(`${action}:${key}`);
@@ -49,7 +57,7 @@ function PtiCard({ p, reload }: { p: Pti; reload: () => void }) {
   };
 
   return (
-    <div className="card p-4">
+    <div ref={ref} className={`card p-4 ${autoOpen ? "ring-2 ring-pine/50" : ""}`}>
       <button onClick={() => setOpen((o) => !o)} className="flex w-full items-center justify-between gap-3 text-left">
         <span className="flex min-w-0 items-center gap-3">
           {p.vehicle_id ? (
@@ -161,6 +169,12 @@ function PtiInner() {
   const [list, setList] = useState<Pti[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "pre" | "post">("all");
+  const [targetId, setTargetId] = useState<string | null>(null);
+
+  useEffect(() => {
+    const id = new URLSearchParams(window.location.search).get("id");
+    if (id) queueMicrotask(() => setTargetId(id));
+  }, []);
 
   const load = useCallback(() => {
     api<Pti[]>("/api/fleet/pti").then((d) => { setList(d); setError(null); })
@@ -207,7 +221,7 @@ function PtiInner() {
         </p>
       ) : (
         <div className="mt-5 space-y-2.5">
-          {shown.map((p) => <PtiCard key={p.id} p={p} reload={load} />)}
+          {shown.map((p) => <PtiCard key={p.id} p={p} reload={load} autoOpen={p.id === targetId} />)}
         </div>
       )}
     </div>

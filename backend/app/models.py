@@ -475,7 +475,9 @@ class InspectionDefect(Base):
 
     id: Mapped[uuid.UUID] = pk()
     vehicle_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("vehicles.id"), index=True)
-    source: Mapped[str] = mapped_column(String(16), default="manual")  # manual | samsara_dvir
+    source: Mapped[str] = mapped_column(String(16), default="manual")  # manual | samsara_dvir | telegram_pti
+    pti_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pre_trip_inspections.id", ondelete="SET NULL"), index=True)  # source inspection, if any
     samsara_defect_id: Mapped[str | None] = mapped_column(String(64), unique=True)
     defect_type: Mapped[str] = mapped_column(String(64))  # tires, brakes, lights, engine, ...
     comment: Mapped[str | None] = mapped_column(Text)

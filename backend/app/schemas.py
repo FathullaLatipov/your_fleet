@@ -530,6 +530,7 @@ class DefectOut(ORMModel):
     id: uuid.UUID
     vehicle_id: uuid.UUID
     source: str
+    pti_id: uuid.UUID | None = None
     defect_type: str
     comment: str | None
     severity: str | None

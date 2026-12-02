@@ -268,6 +268,7 @@ export interface Defect {
   id: string;
   vehicle_id: string;
   source: string;
+  pti_id: string | null;
   defect_type: string;
   comment: string | null;
   severity: string | null;
