@@ -666,6 +666,9 @@ def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db))
     now = utcnow()
     today_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
     month_start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    prior_month_start = datetime(
+        now.year - (1 if now.month == 1 else 0),
+        12 if now.month == 1 else now.month - 1, 1, tzinfo=timezone.utc)
 
     vehicles = db.execute(
         select(Vehicle).where(Vehicle.owner_user_id == user.id)).scalars().all()
@@ -692,7 +695,7 @@ def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db))
             InspectionDefect.status != DefectStatus.RESOLVED)).scalars().all()
         expenses = db.execute(select(VehicleExpense).where(
             VehicleExpense.vehicle_id.in_(vids),
-            VehicleExpense.incurred_at >= month_start)).scalars().all()
+            VehicleExpense.incurred_at >= prior_month_start)).scalars().all()
         inspected_today = set(db.execute(select(PreTripInspection.vehicle_id).where(
             PreTripInspection.owner_user_id == user.id,
             PreTripInspection.performed_at >= today_start)).scalars())
@@ -760,8 +763,9 @@ def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db))
         elif v_missing:
             docs_missing += 1
         if issues:
-            row(v.id, "Papers expired" if v_expired else "Papers missing",
-                " · ".join(issues), "documents", v_expired,
+            title = issues[0] if len(issues) == 1 else (
+                "Papers expired" if v_expired else "Papers missing")
+            row(v.id, title, " · ".join(issues), "documents", v_expired,
                 "Renew paper" if v_expired else "Attach paper",
                 f"/fleet/{v.id}", f"doc-{v.id}")
 
@@ -792,9 +796,13 @@ def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db))
 
     needs.sort(key=lambda r: (not r["urgent"], r["title"]))
 
-    # --- This month's spend (maintenance vs fuel) -------------------------
-    maint_cents = sum(e.amount_cents for e in expenses if e.category != ExpenseCategory.FUEL)
-    fuel_cents = sum(e.amount_cents for e in expenses if e.category == ExpenseCategory.FUEL)
+    # --- This month's spend (maintenance vs fuel), with prior month ------
+    cur = [e for e in expenses if e.incurred_at >= month_start]
+    prev = [e for e in expenses if e.incurred_at < month_start]
+    maint_cents = sum(e.amount_cents for e in cur if e.category != ExpenseCategory.FUEL)
+    fuel_cents = sum(e.amount_cents for e in cur if e.category == ExpenseCategory.FUEL)
+    prev_maint_cents = sum(e.amount_cents for e in prev if e.category != ExpenseCategory.FUEL)
+    prev_fuel_cents = sum(e.amount_cents for e in prev if e.category == ExpenseCategory.FUEL)
 
     coming_up.sort(key=lambda c: c["days_left"])
 
@@ -820,9 +828,13 @@ def fleet_today(user: User = Depends(fleet_user), db: Session = Depends(get_db))
         "in_shop": in_shop[:12],
         "spend_month": {
             "label": now.strftime("%B"),
+            "prior_label": prior_month_start.strftime("%b"),
             "maintenance_cents": maint_cents,
             "fuel_cents": fuel_cents,
             "total_cents": maint_cents + fuel_cents,
+            "prior_maintenance_cents": prev_maint_cents,
+            "prior_fuel_cents": prev_fuel_cents,
+            "prior_total_cents": prev_maint_cents + prev_fuel_cents,
         },
         "coming_up": coming_up[:6],
     }

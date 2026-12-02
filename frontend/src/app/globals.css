@@ -30,6 +30,14 @@
   --color-danger: #a4392e;
   --color-danger-wash: #f9ebe9;
 
+  /* Pastel accent tints for the operational "Today" tiles. */
+  --color-teal: #0d7d6e;
+  --color-teal-wash: #e2f1ee;
+  --color-grape: #6b4ea3;
+  --color-grape-wash: #efe9f6;
+  --color-sky: #2b6fb0;
+  --color-sky-wash: #e6f0f9;
+
   --font-sans: var(--font-inter), "Helvetica Neue", Arial, sans-serif;
   --font-display: var(--font-grotesk), var(--font-inter), sans-serif;
 
@@ -51,6 +59,68 @@ h1, h2, h3, .display {
   font-family: var(--font-display);
   letter-spacing: -0.015em;
 }
+
+/* ==== Driver PTI mini-app skin (shadcn/ui, warm neutral) =====================
+   Scoped to .rd so it never touches the main YourFleet app chrome. Light
+   #f3f3f1 / dark #131211, white cards, near-black primary. */
+.rd {
+  --rd-bg: #f3f3f1;  --rd-card: #ffffff;        --rd-fg: #333333;
+  --rd-muted: #e6e7e4;  --rd-muted-fg: #666666;  --rd-border: #d3d4ce;
+  --rd-input: #cecfc9;  --rd-primary: #171717;   --rd-primary-fg: #fafafa;
+  --rd-ring: #3c83f6;   --rd-destructive: #c52020; --rd-destructive-wash: #fbeceb;
+  --rd-success: #2f8a4e; --rd-success-wash: #e9f4ec;
+  font-family: var(--font-inter), system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-variant: normal;
+  font-feature-settings: normal;
+  letter-spacing: 0;
+  min-height: 100dvh;
+  background: var(--rd-bg);
+  color: var(--rd-fg);
+}
+@media (prefers-color-scheme: dark) {
+  .rd {
+    --rd-bg: #131211;  --rd-card: #242221;        --rd-fg: #f8f8f7;
+    --rd-muted: #3a3836;  --rd-muted-fg: #b1b0a9;  --rd-border: #3f3d3b;
+    --rd-input: #4a4745;  --rd-primary: #f8f8f7;   --rd-primary-fg: #131211;
+    --rd-ring: #61a6fa;   --rd-destructive: #e75f55; --rd-destructive-wash: #2a1816;
+    --rd-success: #58c08a; --rd-success-wash: #16231c;
+  }
+}
+.rd .rd-muted { color: var(--rd-muted-fg); }
+.rd .rd-card {
+  background: var(--rd-card);
+  border: 1px solid var(--rd-border);
+  border-radius: 0.625rem;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.05);
+}
+.rd .rd-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+  height: 2.75rem; padding: 0 1rem; border-radius: 0.5rem;
+  font-size: 0.9375rem; font-weight: 500;
+  background: var(--rd-primary); color: var(--rd-primary-fg);
+  transition: opacity 0.15s, background-color 0.15s;
+}
+.rd .rd-btn:hover { opacity: 0.9; }
+.rd .rd-btn:disabled { opacity: 0.5; pointer-events: none; }
+.rd .rd-btn-outline {
+  display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem;
+  height: 2.75rem; padding: 0 1rem; border-radius: 0.5rem;
+  font-size: 0.9375rem; font-weight: 500;
+  background: var(--rd-card); color: var(--rd-fg); border: 1px solid var(--rd-border);
+  transition: background-color 0.15s, border-color 0.15s;
+}
+.rd .rd-btn-outline:hover { background: var(--rd-muted); }
+.rd .rd-field {
+  width: 100%; border: 1px solid var(--rd-input); background: var(--rd-card);
+  border-radius: 0.5rem; padding: 0.5rem 0.75rem; font-size: 0.9375rem; color: var(--rd-fg);
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+.rd .rd-field:focus {
+  outline: none; border-color: var(--rd-ring);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--rd-ring) 25%, transparent);
+}
+.rd .rd-field::placeholder { color: var(--rd-muted-fg); }
+.rd .rd-divide > * + * { border-top: 1px solid var(--rd-border); }
 
 ::selection {
   background: var(--color-pine);
