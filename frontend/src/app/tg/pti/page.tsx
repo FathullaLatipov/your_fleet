@@ -84,6 +84,7 @@ export default function PtiMiniApp() {
   const [idx, setIdx] = useState(0);
   const [overall, setOverall] = useState<"" | "all_good" | "found_issue">("");
   const [sending, setSending] = useState(false);
+  const [progress, setProgress] = useState(0);  // upload %, -1 = processing on server
   const [doneResult, setDoneResult] = useState<{ result: string; defects: number } | null>(null);
 
   const isDemo = () => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1";
@@ -207,9 +208,28 @@ export default function PtiMiniApp() {
     return { flagged, photos, skipped };
   }, [checklist, items]);
 
+  // Upload via XHR (not fetch) so we can show real upload progress for the
+  // walk-around video, which can be tens of MB over a phone connection.
+  const postForm = (fd: FormData) => new Promise<{ result: string; defects: number }>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${API}/api/tg/submit`);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) setProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    // Bytes are all sent; now the server is saving/analyzing — show a spinner, not 100%.
+    xhr.upload.onload = () => setProgress(-1);
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try { resolve(JSON.parse(xhr.responseText)); } catch { reject(new Error("bad response")); }
+      } else { reject(new Error(`HTTP ${xhr.status}`)); }
+    };
+    xhr.onerror = () => reject(new Error("network"));
+    xhr.send(fd);
+  });
+
   const send = async () => {
     if (!overall || sending) return;
-    setSending(true); setError("");
+    setSending(true); setError(""); setProgress(0);
     if (isDemo()) {
       setDoneResult({ result: overall === "all_good" ? "pass" : "fail", defects: summary.flagged.length });
       setStage("done"); return;
@@ -234,13 +254,11 @@ export default function PtiMiniApp() {
           items[c.key].photos.forEach((f, i) => fd.append("photos", f, `${c.key}__${i}.jpg`));
         });
       }
-      const res = await fetch(`${API}/api/tg/submit`, { method: "POST", body: fd });
-      if (!res.ok) { setError("Couldn't submit. Please try again."); setSending(false); return; }
-      const r = await res.json();
+      const r = await postForm(fd);
       setDoneResult({ result: r.result, defects: r.defects });
       setStage("done");
       setTimeout(() => { try { tgApp()?.close(); } catch { /* ignore */ } }, 3000);
-    } catch { setError("Network error. Please try again."); setSending(false); }
+    } catch { setError("Couldn't submit. Please try again."); setSending(false); setProgress(0); }
   };
 
   // ---- render ----
@@ -507,9 +525,26 @@ export default function PtiMiniApp() {
 
       {error && <p className="mt-3 text-sm font-medium" style={{ color: "var(--rd-destructive)" }}>{error}</p>}
       <button className="rd-btn mt-5 w-full" disabled={!overall || sending} onClick={send}>
-        {sending ? "Sending…" : "Send"}
+        {!sending ? "Send"
+          : progress < 0 ? "Finishing…"
+          : progress < 100 ? `Uploading… ${progress}%`
+          : "Uploading…"}
       </button>
-      {!overall && <p className="mt-2 text-center text-xs rd-muted">Answer the question above first.</p>}
+      {sending && (
+        <div className="mt-3">
+          <div className="h-2 overflow-hidden rounded-full" style={{ background: "var(--rd-muted)" }}>
+            <div className="h-full rounded-full transition-all duration-200"
+              style={{ width: progress < 0 ? "100%" : `${progress}%`, background: "var(--rd-primary)" }} />
+          </div>
+          <p className="mt-2 text-center text-xs rd-muted">
+            {progress < 0 ? "Saving your inspection — hold on…"
+              : progress < 100 ? `Uploading${mode === "video" ? " your video" : ""}… ${progress}%${video ? ` of ${(video.size / 1_000_000).toFixed(1)} MB` : ""}`
+              : "Almost there…"}
+          </p>
+          <p className="mt-1 text-center text-xs rd-muted">Keep this screen open until it finishes.</p>
+        </div>
+      )}
+      {!overall && !sending && <p className="mt-2 text-center text-xs rd-muted">Answer the question above first.</p>}
       <button className="mt-3 w-full text-sm rd-muted"
         onClick={() => { if (mode === "video") { setStage("video"); } else { setIdx(checklist.length - 1); setStage("checklist"); } }}>
         ← Back

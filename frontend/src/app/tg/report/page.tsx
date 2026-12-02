@@ -9,7 +9,7 @@ interface Report {
   unit_number: string | null; trailer_unit: string | null; driver_name: string | null;
   inspection_type: string; mode: string; result: string; defect_count: number;
   performed_at: string | null; lat: number | null; lng: number | null;
-  location_label: string | null; items: Item[];
+  location_label: string | null; video_path: string | null; items: Item[];
 }
 
 function BrandHeader() {
@@ -93,6 +93,18 @@ function ReportView() {
           ))}
         </dl>
       </div>
+
+      {rep.mode === "video" && (
+        <div className="rd-card mt-3 p-4">
+          <p className="text-sm font-medium">Walk-around video</p>
+          {rep.video_path ? (
+            <video src={`${API}${rep.video_path}`} controls playsInline preload="metadata"
+              className="mt-2 w-full rounded-lg border" style={{ borderColor: "var(--rd-border)" }} />
+          ) : (
+            <p className="mt-1 text-xs rd-muted">No video attached yet.</p>
+          )}
+        </div>
+      )}
 
       <ul className="rd-card rd-divide mt-3 overflow-hidden p-0">
         {rep.items.map((it, i) => (

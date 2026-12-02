@@ -688,7 +688,10 @@ class PtiOut(ORMModel):
     unit_number: str | None
     driver_name: str | None
     inspection_type: str
+    mode: str
     result: str
     defect_count: int
     items: list
+    video_path: str | None
+    trailer_unit: str | None
     performed_at: datetime

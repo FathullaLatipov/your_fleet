@@ -23,9 +23,12 @@ interface Pti {
   unit_number: string | null;
   driver_name: string | null;
   inspection_type: string;
+  mode: string;
   result: "pass" | "fail";
   defect_count: number;
   items: PtiItem[];
+  video_path: string | null;
+  trailer_unit: string | null;
   performed_at: string;
 }
 
@@ -78,7 +81,19 @@ function PtiCard({ p, reload }: { p: Pti; reload: () => void }) {
         </span>
       </button>
       {open && (
-        <ul className="mt-3 space-y-2.5 border-t border-line pt-3 text-sm">
+        <div className="mt-3 border-t border-line pt-3">
+          {p.mode === "video" && (
+            <div className="mb-3">
+              <p className="text-xs font-semibold text-steel">Walk-around video</p>
+              {p.video_path ? (
+                <video src={`${MEDIA}${p.video_path}`} controls playsInline preload="metadata"
+                       className="mt-1.5 w-full max-w-sm rounded-lg border border-line" />
+              ) : (
+                <p className="mt-1 text-xs text-faint">No video attached.</p>
+              )}
+            </div>
+          )}
+        <ul className="space-y-2.5 text-sm">
           {p.items.map((i) => (
             <li key={i.key}>
               <div className="flex items-start justify-between gap-3">
@@ -135,6 +150,7 @@ function PtiCard({ p, reload }: { p: Pti; reload: () => void }) {
             </li>
           ))}
         </ul>
+        </div>
       )}
     </div>
   );
