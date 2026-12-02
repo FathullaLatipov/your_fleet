@@ -23,13 +23,14 @@ from fastapi import (
     UploadFile,
     status,
 )
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import get_settings
 from app.db import SessionLocal, get_db
 from app.models import (
+    FleetDriver,
     InspectionDefect,
     PreTripInspection,
     PtiToken,
@@ -45,6 +46,30 @@ router = APIRouter(prefix="/api/tg", tags=["telegram-webapp"])
 
 MAX_PHOTOS = 60
 MAX_PHOTO_BYTES = 8_000_000
+MAX_VIDEO_BYTES = 64_000_000  # one walk-around clip; see Vercel body-size note in the spec
+
+
+def _video_ext(head: bytes) -> str | None:
+    """Return a safe video extension if `head` is a real video container, else
+    None. Keeps non-video uploads (and anything script-bearing) off disk."""
+    if head[4:8] == b"ftyp":  # ISO base media: mp4 / mov / m4v
+        return "mov" if head[8:12] == b"qt  " else "mp4"
+    if head[:4] == b"\x1aE\xdf\xa3":  # Matroska / WebM
+        return "webm"
+    if head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "avi"
+    return None
+
+
+def _match_one(db: Session, model, owner_id, unit: str):
+    """Find the single fleet record (truck/trailer) whose unit matches what the
+    driver typed, case-insensitively, within this carrier. None if no/ambiguous."""
+    if not unit:
+        return None
+    rows = db.execute(select(model).where(
+        model.owner_user_id == owner_id,
+        func.lower(model.unit_number) == unit.lower())).scalars().all()
+    return rows[0] if len(rows) == 1 else None
 
 
 def _image_ext(head: bytes) -> str | None:
@@ -211,12 +236,18 @@ async def submit(background: BackgroundTasks,
                  t: str | None = Form(None), init_data: str | None = Form(None),
                  payload: str = Form(...),
                  photos: list[UploadFile] = File(default=[]),
+                 video: UploadFile | None = File(None),
                  db: Session = Depends(get_db)):
     ctx = _resolve(db, t, init_data)
     try:
         data = json.loads(payload)
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Bad payload")
+
+    # The driver types the unit numbers; we match them to the fleet. An explicit
+    # id (legacy web entry) still wins when present.
+    truck_unit = "".join(c for c in str(data.get("truck_unit") or "")[:32] if c >= " ").strip()
+    trailer_unit_in = "".join(c for c in str(data.get("trailer_unit") or "")[:32] if c >= " ").strip()
 
     vehicle = None
     vid = data.get("vehicle_id")
@@ -227,6 +258,8 @@ async def submit(background: BackgroundTasks,
             vehicle = None
         if vehicle is None or vehicle.owner_user_id != ctx.owner_user_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Truck not found")
+    elif truck_unit:
+        vehicle = _match_one(db, Vehicle, ctx.owner_user_id, truck_unit)
 
     trailer = None
     tid = data.get("trailer_id")
@@ -237,12 +270,20 @@ async def submit(background: BackgroundTasks,
             trailer = None
         if trailer is None or trailer.owner_user_id != ctx.owner_user_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Trailer not found")
+    elif trailer_unit_in:
+        trailer = _match_one(db, Trailer, ctx.owner_user_id, trailer_unit_in)
 
     # Driver-entered name: drop control chars and angle brackets (defense in depth
     # — it's also HTML-escaped wherever it's rendered), then fall back to the link.
     raw_name = "".join(c for c in str(data.get("driver_name") or "")[:128]
                        if c >= " " and c not in "<>").strip()
     driver_name = raw_name or ctx.driver_name
+    driver = None
+    if raw_name:
+        hits = db.execute(select(FleetDriver).where(
+            FleetDriver.owner_user_id == ctx.owner_user_id,
+            func.lower(FleetDriver.name) == raw_name.lower())).scalars().all()
+        driver = hits[0] if len(hits) == 1 else None
     lat, lng = _float(data.get("lat")), _float(data.get("lng"))
 
     norm = []
@@ -259,12 +300,13 @@ async def submit(background: BackgroundTasks,
 
     pti = PreTripInspection(
         owner_user_id=ctx.owner_user_id, vehicle_id=vehicle.id if vehicle else None,
-        unit_number=vehicle.unit_number if vehicle else None, driver_name=driver_name,
+        unit_number=(vehicle.unit_number if vehicle else truck_unit) or None,
+        driver_name=driver_name,
         chat_id=ctx.chat_id,
         inspection_type="post" if data.get("inspection_type") == "post" else "pre",
         mode="video" if data.get("mode") == "video" else "photo",
         trailer_id=trailer.id if trailer else None,
-        trailer_unit=trailer.unit_number if trailer else None,
+        trailer_unit=(trailer.unit_number if trailer else trailer_unit_in) or None,
         lat=lat, lng=lng,
         location_label=(str(data.get("location_label"))[:128] if data.get("location_label") else None),
         result=result, defect_count=len(defects), items=norm, performed_at=utcnow(),
@@ -295,6 +337,25 @@ async def submit(background: BackgroundTasks,
             by_key[item_key]["photos"].append(rel)
         saved += 1
     flag_modified(pti, "items")  # nested photo lists changed in place
+
+    # One walk-around video (video mode). Bounded read + container sniff so only a
+    # real video lands on disk.
+    if video is not None:
+        vcontent = await video.read(MAX_VIDEO_BYTES + 1)
+        if vcontent and len(vcontent) <= MAX_VIDEO_BYTES:
+            vext = _video_ext(vcontent[:16])
+            if vext:
+                media.mkdir(parents=True, exist_ok=True)
+                vname = f"{uuid.uuid4().hex}.{vext}"
+                (media / vname).write_bytes(vcontent)
+                pti.video_path = f"/media/pti/{pti.id}/{vname}"
+
+    # Connect what the driver named: hook the trailer to the truck and the driver
+    # to the truck when each matched one record (reversible in the fleet app).
+    if vehicle is not None and trailer is not None and trailer.assigned_vehicle_id != vehicle.id:
+        trailer.assigned_vehicle_id = vehicle.id
+    if driver is not None and vehicle is not None and driver.assigned_vehicle_id != vehicle.id:
+        driver.assigned_vehicle_id = vehicle.id
 
     if vehicle is not None:
         for d in defects:
@@ -337,5 +398,6 @@ def report(pti_id: str, k: str, db: Session = Depends(get_db)):
         "defect_count": pti.defect_count,
         "performed_at": pti.performed_at.isoformat() if pti.performed_at else None,
         "lat": pti.lat, "lng": pti.lng, "location_label": pti.location_label,
+        "video_path": pti.video_path,
         "items": pti.items or [],
     }

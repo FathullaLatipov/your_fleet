@@ -678,6 +678,7 @@ class PreTripInspection(Base):
     lat: Mapped[float | None] = mapped_column(Float)
     lng: Mapped[float | None] = mapped_column(Float)
     location_label: Mapped[str | None] = mapped_column(String(128))
+    video_path: Mapped[str | None] = mapped_column(String(255))  # walk-around video (video mode)
     result: Mapped[str] = mapped_column(String(8))          # pass | fail
     defect_count: Mapped[int] = mapped_column(Integer, default=0)
     items: Mapped[dict] = mapped_column(JSON, default=dict)  # [{key,label,status,note,photos}]

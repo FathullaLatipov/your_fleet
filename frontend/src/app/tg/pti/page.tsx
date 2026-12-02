@@ -46,20 +46,37 @@ const Shell = ({ children }: { children: React.ReactNode }) => (
   </div>
 );
 
+/* One continuous walk-around video covers all of these, in order. */
+const VIDEO_STEPS: [string, string][] = [
+  ["In-cab gauges", "The dash gauges with the air pressure readable — engine running, headlights and four-way flashers on for the walk."],
+  ["Front of truck", "The front of the tractor, bumper to windshield, with both headlights lit."],
+  ["Driver side of tractor", "The left front corner of the tractor — steer tire, cab door, and steps."],
+  ["Left steer tire", "The left steer tire up close — tread, sidewall, and lug nuts."],
+  ["Left drive tires", "The left drive tires up close — both duals and the gap between them."],
+  ["Left trailer tires", "Still on the driver side — the left trailer tires up close, both duals and the gap between them."],
+  ["Trailer, driver side and rear", "The left side of the trailer and its rear doors from the back corner — tires, mudflap, and reflective tape."],
+  ["Rear of trailer", "The rear doors, tail lights, reflective tape, and license plate."],
+  ["Right trailer tires", "Around on the passenger side — the right trailer tires up close, both duals and the gap between them."],
+  ["Right drive tires", "Further up the right side — the right drive tires up close, both duals and the gap between them."],
+  ["Right steer tire", "The right steer tire up close — tread, sidewall, and lug nuts — ending at the cab door."],
+];
+
 export default function PtiMiniApp() {
-  const [stage, setStage] = useState<"loading" | "error" | "setup" | "location" | "checklist" | "summary" | "done">("loading");
+  const [stage, setStage] = useState<"loading" | "error" | "setup" | "location" | "checklist" | "video" | "summary" | "done">("loading");
   const [error, setError] = useState<string>("");
   const [ctx, setCtx] = useState<Ctx | null>(null);
   const initDataRef = useRef<string>("");
   const tokenRef = useRef<string>("");
 
-  const [mode, setMode] = useState<"photo">("photo");
+  const [mode, setMode] = useState<"photo" | "video">("photo");
   const [name, setName] = useState<string>("");
-  const [truckId, setTruckId] = useState<string>("");
-  const [trailerId, setTrailerId] = useState<string>("");
+  const [truckUnit, setTruckUnit] = useState<string>("");
+  const [trailerUnit, setTrailerUnit] = useState<string>("");
   const [inspType, setInspType] = useState<"pre" | "post">("pre");
   const [loc, setLoc] = useState<Loc>(null);
   const [locating, setLocating] = useState(false);
+  const [video, setVideo] = useState<File | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string>("");
   const [items, setItems] = useState<Record<string, ItemState>>({});
   const [idx, setIdx] = useState(0);
   const [overall, setOverall] = useState<"" | "all_good" | "found_issue">("");
@@ -79,7 +96,6 @@ export default function PtiMiniApp() {
     setName(data.driver_name || "");
     setItems(Object.fromEntries(data.checklist.map((c) => [c.key,
       { photos: [], urls: [], issue: false, note: "", skipped: false, done: false }])));
-    setTruckId(data.trucks[0]?.id ?? "");
     setStage("setup");
   }, []);
 
@@ -155,13 +171,21 @@ export default function PtiMiniApp() {
     else setStage("summary");
   };
 
+  const afterLocation = () => setStage(mode === "video" ? "video" : "checklist");
+
   const shareLocation = () => {
-    if (typeof navigator === "undefined" || !navigator.geolocation) { setStage("checklist"); return; }
+    if (typeof navigator === "undefined" || !navigator.geolocation) { afterLocation(); return; }
     setLocating(true);
     navigator.geolocation.getCurrentPosition(
-      (p) => { setLoc({ lat: +p.coords.latitude.toFixed(5), lng: +p.coords.longitude.toFixed(5) }); setLocating(false); setStage("checklist"); },
-      () => { setLocating(false); setStage("checklist"); },
+      (p) => { setLoc({ lat: +p.coords.latitude.toFixed(5), lng: +p.coords.longitude.toFixed(5) }); setLocating(false); afterLocation(); },
+      () => { setLocating(false); afterLocation(); },
       { enableHighAccuracy: true, timeout: 10000 });
+  };
+
+  const pickVideo = (f: File | null) => {
+    if (!f) return;
+    setVideo(f);
+    setVideoUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(f); });
   };
 
   const summary = useMemo(() => {
@@ -179,7 +203,7 @@ export default function PtiMiniApp() {
       setStage("done"); return;
     }
     try {
-      const payloadItems = checklist.map((c) => {
+      const payloadItems = mode === "video" ? [] : checklist.map((c) => {
         const s = items[c.key];
         const status = s.issue ? "defect" : s.skipped ? "skipped" : "ok";
         return { key: c.key, label: c.label, status, note: s.issue ? s.note : "" };
@@ -187,14 +211,17 @@ export default function PtiMiniApp() {
       const fd = new FormData();
       authFields(fd);
       fd.append("payload", JSON.stringify({
-        vehicle_id: truckId || null, trailer_id: trailerId || null, mode,
-        driver_name: name || null, inspection_type: inspType, overall,
+        truck_unit: truckUnit.trim() || null, trailer_unit: trailerUnit.trim() || null, mode,
+        driver_name: name.trim() || null, inspection_type: inspType, overall,
         lat: loc?.lat ?? null, lng: loc?.lng ?? null,
         items: payloadItems,
       }));
-      checklist.forEach((c) => {
-        items[c.key].photos.forEach((f, i) => fd.append("photos", f, `${c.key}__${i}.jpg`));
-      });
+      if (mode === "video" && video) fd.append("video", video, video.name || "walkaround.mp4");
+      if (mode === "photo") {
+        checklist.forEach((c) => {
+          items[c.key].photos.forEach((f, i) => fd.append("photos", f, `${c.key}__${i}.jpg`));
+        });
+      }
       const res = await fetch(`${API}/api/tg/submit`, { method: "POST", body: fd });
       if (!res.ok) { setError("Couldn't submit. Please try again."); setSending(false); return; }
       const r = await res.json();
@@ -205,8 +232,8 @@ export default function PtiMiniApp() {
   };
 
   // ---- render ----
-  const unitLabel = ctx?.trucks.find((t) => t.id === truckId)?.unit_number;
-  const trailerLabel = ctx?.trailers.find((t) => t.id === trailerId)?.unit_number;
+  const unitLabel = truckUnit.trim();
+  const trailerLabel = trailerUnit.trim();
 
   if (stage === "loading") return (
     <Shell>
@@ -230,7 +257,7 @@ export default function PtiMiniApp() {
     <Shell>
       <div className="rd-card p-5">
         <h1 className="text-xl font-semibold tracking-tight">Let&apos;s run your inspection</h1>
-        <p className="mt-1 text-sm rd-muted">Photos, stamped with time and location.</p>
+        <p className="mt-1 text-sm rd-muted">Stamped with the time and where you are.</p>
 
         <p className="mt-5 text-sm font-medium">Which inspection is this?</p>
         <div className="mt-2 grid grid-cols-2 gap-3">
@@ -249,17 +276,17 @@ export default function PtiMiniApp() {
 
         <p className="mt-5 text-sm font-medium">How will you capture it?</p>
         <div className="mt-2 grid grid-cols-2 gap-3">
-          <button onClick={() => setMode("photo")}
-            className="rounded-lg border p-3.5 text-left transition-colors"
-            style={{ borderColor: "var(--rd-primary)", background: "var(--rd-muted)" }}>
-            <span className="block text-sm font-semibold">📷 Photos</span>
-            <span className="mt-0.5 block text-xs rd-muted">A photo of each item</span>
-          </button>
-          <div className="rounded-lg border p-3.5 text-left opacity-55"
-            style={{ borderColor: "var(--rd-border)", background: "var(--rd-card)" }}>
-            <span className="block text-sm font-semibold">🎥 Video</span>
-            <span className="mt-0.5 block text-xs rd-muted">Walk-around · soon</span>
-          </div>
+          {([["photo", "📷 Photos", "A photo of each item"], ["video", "🎥 Video", "One walk-around clip"]] as const).map(([k, t, s]) => {
+            const sel = mode === k;
+            return (
+              <button key={k} onClick={() => setMode(k)}
+                className="rounded-lg border p-3.5 text-left transition-colors"
+                style={{ borderColor: sel ? "var(--rd-primary)" : "var(--rd-border)", background: sel ? "var(--rd-muted)" : "var(--rd-card)" }}>
+                <span className="block text-sm font-semibold">{t}</span>
+                <span className="mt-0.5 block text-xs rd-muted">{s}</span>
+              </button>
+            );
+          })}
         </div>
 
         <p className="mt-5 text-sm font-medium">Your name</p>
@@ -268,25 +295,25 @@ export default function PtiMiniApp() {
 
         <div className="mt-5 grid grid-cols-2 gap-3">
           <div>
-            <p className="text-sm font-medium">Truck</p>
-            {ctx.trucks.length === 0 ? (
-              <p className="mt-2 text-xs rd-muted">No trucks yet — ask dispatch.</p>
-            ) : (
-              <select className="rd-field mt-2" value={truckId} onChange={(e) => setTruckId(e.target.value)}>
-                {ctx.trucks.map((t) => <option key={t.id} value={t.id}>#{t.unit_number}</option>)}
-              </select>
-            )}
+            <p className="text-sm font-medium">Truck #</p>
+            <input className="rd-field mt-2" value={truckUnit} onChange={(e) => setTruckUnit(e.target.value)}
+              list="truck-units" inputMode="text" placeholder="Unit number" />
+            <datalist id="truck-units">
+              {ctx.trucks.map((t) => <option key={t.id} value={t.unit_number} />)}
+            </datalist>
           </div>
           <div>
-            <p className="text-sm font-medium">Trailer</p>
-            <select className="rd-field mt-2" value={trailerId} onChange={(e) => setTrailerId(e.target.value)}>
-              <option value="">None</option>
-              {ctx.trailers.map((t) => <option key={t.id} value={t.id}>#{t.unit_number}</option>)}
-            </select>
+            <p className="text-sm font-medium">Trailer #</p>
+            <input className="rd-field mt-2" value={trailerUnit} onChange={(e) => setTrailerUnit(e.target.value)}
+              list="trailer-units" inputMode="text" placeholder="Optional" />
+            <datalist id="trailer-units">
+              {ctx.trailers.map((t) => <option key={t.id} value={t.unit_number} />)}
+            </datalist>
           </div>
         </div>
+        <p className="mt-2 text-xs rd-muted">Type your name, truck and trailer — we&apos;ll match them to your fleet and link them up.</p>
 
-        <button className="rd-btn mt-6 w-full" disabled={!truckId}
+        <button className="rd-btn mt-6 w-full" disabled={!name.trim() || !truckUnit.trim()}
           onClick={() => { setIdx(0); setStage("location"); }}>
           Start inspection
         </button>
@@ -303,7 +330,54 @@ export default function PtiMiniApp() {
         <button className="rd-btn mt-5 w-full" disabled={locating} onClick={shareLocation}>
           {locating ? "Getting location…" : "📍 Share my location"}
         </button>
-        <button className="mt-3 w-full text-sm rd-muted" onClick={() => setStage("checklist")}>Skip</button>
+        <button className="mt-3 w-full text-sm rd-muted" onClick={afterLocation}>Skip</button>
+        <button className="mt-1 w-full text-sm rd-muted" onClick={() => setStage("setup")}>← Back</button>
+      </div>
+    </Shell>
+  );
+
+  if (stage === "video") return (
+    <Shell>
+      <div className="flex items-center justify-between text-xs rd-muted">
+        <span>Walk-around video</span>
+        <span>#{unitLabel}{trailerLabel ? ` · ⛟ ${trailerLabel}` : ""}</span>
+      </div>
+
+      <div className="rd-card mt-2 p-5">
+        <h2 className="text-lg font-semibold tracking-tight">Film one walk-around video</h2>
+        <p className="mt-1 text-sm rd-muted">
+          Your phone didn&apos;t let this page use the camera, so use your camera app instead.
+          Record one video — in order — covering:
+        </p>
+
+        <ol className="mt-3 space-y-2">
+          {VIDEO_STEPS.map(([t, d], i) => (
+            <li key={t} className="flex gap-2.5">
+              <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold"
+                style={{ background: "var(--rd-muted)", color: "var(--rd-muted-fg)" }}>{i + 1}</span>
+              <span className="text-sm"><span className="font-medium">{t}.</span> <span className="rd-muted">{d}</span></span>
+            </li>
+          ))}
+        </ol>
+
+        <p className="mt-4 text-xs rd-muted">Keep it steady and slow — one continuous clip is best. Then upload it here.</p>
+
+        {videoUrl && (
+          <video src={videoUrl} controls className="mt-3 w-full rounded-lg border" style={{ borderColor: "var(--rd-border)" }} />
+        )}
+
+        <label className="rd-btn-outline mt-3 w-full cursor-pointer">
+          🎥 {video ? "Choose a different video" : "Upload walk-around video"}
+          <input type="file" accept="video/*" className="hidden"
+            onChange={(e) => pickVideo(e.target.files?.[0] ?? null)} />
+        </label>
+        {video && <p className="mt-2 text-center text-xs rd-muted">{video.name}</p>}
+
+        <div className="mt-5 flex gap-2">
+          <button className="rd-btn-outline flex-1" onClick={() => setStage("location")}>← Back</button>
+          <button className="rd-btn flex-1" disabled={!video} onClick={() => setStage("summary")}>Review</button>
+        </div>
+        {!video && <p className="mt-2 text-center text-xs rd-muted">Upload your video to continue.</p>}
       </div>
     </Shell>
   );
@@ -353,6 +427,8 @@ export default function PtiMiniApp() {
         )}
 
         <div className="mt-5 flex gap-2">
+          <button className="rd-btn-outline flex-1"
+            onClick={() => { if (idx > 0) setIdx(idx - 1); else setStage("location"); }}>← Back</button>
           <button className="rd-btn-outline flex-1" onClick={() => advance(cur.key, "skip")}>Skip</button>
           <button className="rd-btn flex-1" onClick={() => advance(cur.key, "next")}>
             {idx + 1 < checklist.length ? "Next" : "Review"}
@@ -368,36 +444,40 @@ export default function PtiMiniApp() {
       <p className="mt-1 text-sm rd-muted">Then it goes to your office.</p>
 
       <dl className="rd-card rd-divide mt-4 overflow-hidden p-0 text-sm">
-        {[
-          ["Inspection", `${inspType === "pre" ? "Pre-trip" : "Post-trip"} · Photos`],
+        {([
+          ["Inspection", `${inspType === "pre" ? "Pre-trip" : "Post-trip"} · ${mode === "video" ? "Video" : "Photos"}`],
           ["Driver", name || "—"],
           ["Truck", unitLabel ? `#${unitLabel}` : "—"],
           ["Trailer", trailerLabel ? `#${trailerLabel}` : "—"],
           ["Location", loc ? "1 pin" : "Not shared"],
-          ["Photos", `${summary.photos}`],
-          ["Skipped", `${summary.skipped} step${summary.skipped === 1 ? "" : "s"}`],
-        ].map(([k, v]) => (
+          ...(mode === "video"
+            ? [["Video", video ? "1 walk-around clip" : "Not attached"]]
+            : [["Photos", `${summary.photos}`],
+               ["Skipped", `${summary.skipped} step${summary.skipped === 1 ? "" : "s"}`]]),
+        ] as [string, string][]).map(([k, v]) => (
           <div key={k} className="flex items-center justify-between px-4 py-2.5">
             <dt className="rd-muted">{k}</dt><dd className="font-medium">{v}</dd>
           </div>
         ))}
       </dl>
 
-      <ul className="rd-card rd-divide mt-3 overflow-hidden p-0">
-        {checklist.map((c) => {
-          const s = items[c.key];
-          return (
-            <li key={c.key} className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
-              <span className="min-w-0 truncate">{c.label}</span>
-              <span className="shrink-0 text-xs font-medium">
-                {s.issue ? <span style={{ color: "var(--rd-destructive)" }}>⚠️ Issue</span>
-                  : s.skipped ? <span className="rd-muted">Skipped</span>
-                  : <span style={{ color: "var(--rd-success)" }}>✓ OK{s.photos.length ? ` · ${s.photos.length}📷` : ""}</span>}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+      {mode === "photo" && (
+        <ul className="rd-card rd-divide mt-3 overflow-hidden p-0">
+          {checklist.map((c) => {
+            const s = items[c.key];
+            return (
+              <li key={c.key} className="flex items-center justify-between gap-3 px-4 py-3 text-sm">
+                <span className="min-w-0 truncate">{c.label}</span>
+                <span className="shrink-0 text-xs font-medium">
+                  {s.issue ? <span style={{ color: "var(--rd-destructive)" }}>⚠️ Issue</span>
+                    : s.skipped ? <span className="rd-muted">Skipped</span>
+                    : <span style={{ color: "var(--rd-success)" }}>✓ OK{s.photos.length ? ` · ${s.photos.length}📷` : ""}</span>}
+                </span>
+              </li>
+            );
+          })}
+        </ul>
+      )}
 
       <p className="mt-5 text-sm font-medium">Anything wrong? <span className="font-normal rd-muted">Your office sees this first.</span></p>
       <div className="mt-2 grid grid-cols-2 gap-3">
@@ -418,7 +498,10 @@ export default function PtiMiniApp() {
         {sending ? "Sending…" : "Send"}
       </button>
       {!overall && <p className="mt-2 text-center text-xs rd-muted">Answer the question above first.</p>}
-      <button className="mt-3 w-full text-sm rd-muted" onClick={() => { setIdx(0); setStage("checklist"); }}>← Back to checklist</button>
+      <button className="mt-3 w-full text-sm rd-muted"
+        onClick={() => { if (mode === "video") { setStage("video"); } else { setIdx(checklist.length - 1); setStage("checklist"); } }}>
+        ← Back
+      </button>
     </Shell>
   );
 

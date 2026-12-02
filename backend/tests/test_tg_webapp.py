@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from app.models import (
+    FleetDriver,
     InspectionDefect,
     PreTripInspection,
     PtiToken,
@@ -213,6 +214,63 @@ class TestTgTokenFlow:
         assert r.status_code == 200
         pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
         assert pti.lat is None and pti.lng is None
+
+    def test_submit_matches_and_links_truck_trailer_and_driver(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt8@example.com")
+        veh = Vehicle(owner_user_id=u.id, unit_number="080")
+        trl = Trailer(owner_user_id=u.id, unit_number="50")
+        drv = FleetDriver(owner_user_id=u.id, name="Fathulla Latipov")
+        db.add_all([veh, trl, drv]); db.commit()
+        tok = mint_token(db, u.id, chat_id=-9008)
+        payload = {"truck_unit": "080", "trailer_unit": "50", "driver_name": "fathulla latipov",
+                   "inspection_type": "pre", "overall": "all_good", "items": []}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 200, r.text
+        db.refresh(trl); db.refresh(drv)
+        assert trl.assigned_vehicle_id == veh.id   # trailer hooked to the matched truck
+        assert drv.assigned_vehicle_id == veh.id    # driver assigned to the matched truck
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.vehicle_id == veh.id and pti.trailer_unit == "50"
+
+    def test_submit_stores_typed_units_when_no_fleet_match(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt9@example.com")
+        tok = mint_token(db, u.id, chat_id=-9009)
+        payload = {"truck_unit": "999", "trailer_unit": "T-7", "driver_name": "Nobody",
+                   "inspection_type": "pre", "overall": "all_good", "items": []}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 200
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.vehicle_id is None and pti.unit_number == "999" and pti.trailer_unit == "T-7"
+
+    def test_submit_accepts_walkaround_video(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt11@example.com")
+        tok = mint_token(db, u.id, chat_id=-9011)
+        payload = {"mode": "video", "inspection_type": "pre", "overall": "all_good", "items": []}
+        mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00moovdata"
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)},
+                        files=[("video", ("walk.mp4", mp4, "video/mp4"))])
+        assert r.status_code == 200, r.text
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.mode == "video" and pti.video_path and pti.video_path.endswith(".mp4")
+        assert (tmp_path / "pti" / str(pti.id) / Path(pti.video_path).name).exists()
+
+    def test_submit_rejects_non_video_as_video(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt12@example.com")
+        tok = mint_token(db, u.id, chat_id=-9012)
+        payload = {"mode": "video", "inspection_type": "pre", "overall": "all_good", "items": []}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)},
+                        files=[("video", ("x.html", b"<script>alert(1)</script>", "text/html"))])
+        assert r.status_code == 200
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.video_path is None  # not a real video -> nothing stored
 
     def test_report_valid_and_bad_sig(self, client, db):
         from app.api.tg import report_sig
