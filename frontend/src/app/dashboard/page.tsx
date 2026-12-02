@@ -4,541 +4,317 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
-import { StatusBadge } from "@/components/badges";
-import { FleetFault } from "@/components/FaultCard";
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { fmtUsd } from "@/lib/types";
 
-/* Contract for GET /api/fleet/analytics. */
-interface Analytics {
-  kpis: {
-    trucks: number;
-    trucks_in_repair: number;
-    open_defects: number;
-    major_defects: number;
-    active_requests: number;
-    maintenance_overdue: number;
-    maintenance_due_soon: number;
-    document_warnings: number;
-    spend_total_cents: number;
-    spend_period_cents: number;
+/* Contract for GET /api/fleet/today. */
+interface Today {
+  carrier_name: string;
+  fleet: { trucks: number; trailers: number };
+  tiles: {
+    oil_overdue: number;
+    oil_due_soon: number;
+    pti_unresolved: number;
+    pti_major: number;
+    walkarounds_missing: number;
+    walkarounds_total: number;
+    requests_open: number;
+    docs_holding: number;
+    docs_expired: number;
+    docs_missing: number;
+    in_shop_now: number;
+    dot_due_30d: number;
+    dot_expired: number;
   };
-  spend_trend: { month: string; total_cents: number }[];
-  spend_by_category: { category: string; total_cents: number }[];
-  top_issues: { label: string; count: number }[];
-  deadlines: {
-    vehicle_id: string;
-    unit_number: string;
-    title: string;
-    status: "overdue" | "due_soon";
-    miles_left: number | null;
-    days_left: number | null;
-  }[];
-  open_defect_list: {
-    id: string;
-    vehicle_id: string;
-    unit_number: string;
-    defect_type: string;
-    severity: string | null;
-    reported_at: string;
-  }[];
-  active_request_list: {
-    id: string;
-    status: string;
-    issue_description: string;
-    created_at: string;
-    unit_number: string | null;
-  }[];
+  needs_decision: Decision[];
+  in_shop: InShop[];
+  spend_month: { label: string; maintenance_cents: number; fuel_cents: number; total_cents: number };
+  coming_up: { unit: string; title: string; days_left: number; due_date: string }[];
+}
+interface Decision {
+  id: string;
+  unit: string;
+  driver: string | null;
+  title: string;
+  detail: string;
+  category: "oil" | "shop" | "documents" | "pti" | "fleet";
+  urgent: boolean;
+  action: string;
+  href: string;
+}
+interface InShop {
+  id: string;
+  wo_number: number;
+  unit: string;
+  shop_name: string | null;
+  stage: string;
+  href: string;
 }
 
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const CAT_LABEL: Record<Decision["category"], string> = {
+  oil: "Oil", shop: "Shop", documents: "Documents", pti: "PTI", fleet: "Fleet",
+};
+const CAT_ORDER: Decision["category"][] = ["oil", "shop", "documents", "pti", "fleet"];
 
-function monthLabel(ym: string): string {
-  const m = Number(ym.split("-")[1]);
-  return MONTHS[m - 1] ?? ym;
-}
+/* ---- icons (stroke, inherit color) ---------------------------------- */
+type IconProps = { className?: string };
+const I = {
+  droplet: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M12 3s6 6.5 6 10.5A6 6 0 0 1 6 13.5C6 9.5 12 3 12 3Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>,
+  gauge: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M4 15a8 8 0 1 1 16 0" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /><path d="M12 15l4-3" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>,
+  clipboard: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><rect x="5" y="4" width="14" height="17" rx="2" stroke="currentColor" strokeWidth="1.8" /><path d="M9 4.5A1.5 1.5 0 0 1 10.5 3h3A1.5 1.5 0 0 1 15 4.5V6H9V4.5Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /><path d="M9 12l2 2 4-4" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>,
+  camera: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><rect x="3" y="7" width="18" height="13" rx="2.5" stroke="currentColor" strokeWidth="1.8" /><path d="M8 7l1.2-2h5.6L16 7" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /><circle cx="12" cy="13.5" r="3.2" stroke="currentColor" strokeWidth="1.8" /></svg>,
+  box: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /><path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>,
+  doc: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M7 3h7l4 4v14a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /><path d="M14 3v4h4M9 13h6M9 16.5h6" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" /></svg>,
+  wrench: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M15 7a4 4 0 0 1-5 4.9L6 16l2 2 4.1-4.1A4 4 0 0 0 17 9l-2 2-2-2 2-2Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>,
+  shield: (p: IconProps) => <svg viewBox="0 0 24 24" fill="none" className={p.className}><path d="M12 3l7 2.5v5c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9v-5L12 3Z" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" /></svg>,
+};
 
-/* Compact y-axis money label: $0, $850, $1.2k */
-function compactUsd(cents: number): string {
-  const d = cents / 100;
-  if (d >= 1000) {
-    const k = d / 1000;
-    return `$${k >= 10 ? Math.round(k) : k.toFixed(1).replace(/\.0$/, "")}k`;
-  }
-  return `$${Math.round(d)}`;
-}
-
-function greeting(): string {
-  const h = new Date().getHours();
-  if (h < 12) return "Good morning";
-  if (h < 18) return "Good afternoon";
-  return "Good evening";
+function Tile({
+  icon, label, value, sub, href,
+}: {
+  icon: (p: IconProps) => React.ReactNode;
+  label: string;
+  value: number;
+  sub?: React.ReactNode;
+  href: string;
+}) {
+  const Icon = icon;
+  return (
+    <Link
+      href={href}
+      className="card flex flex-col p-5 transition-[border-color,box-shadow] hover:border-pine/50 hover:shadow-(--shadow-lift)"
+    >
+      <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-pine-wash text-pine">
+        <Icon className="h-5 w-5" />
+      </span>
+      <p className="display mt-4 text-3xl font-bold leading-none tabular-nums">{value}</p>
+      <p className="mt-1.5 text-sm font-medium text-steel">{label}</p>
+      {sub && <p className="mt-1 text-xs">{sub}</p>}
+    </Link>
+  );
 }
 
 function UnitChip({ unit }: { unit: string }) {
-  return (
-    <span className="rounded bg-mist px-1.5 py-0.5 text-xs font-semibold text-steel">#{unit}</span>
-  );
+  return <span className="shrink-0 rounded bg-mist px-1.5 py-0.5 text-xs font-semibold text-steel">#{unit || "—"}</span>;
 }
 
-/* Hand-rolled monthly spend bar chart: 6 bars, amber, baseline-anchored. */
-function SpendTrendChart({ trend }: { trend: Analytics["spend_trend"] }) {
-  const max = Math.max(...trend.map((t) => t.total_cents), 0);
-
-  if (max === 0) {
-    return (
-      <div className="flex min-h-44 items-center justify-center rounded-lg border border-dashed border-line bg-mist/60 px-4 py-8 text-center">
-        <p className="max-w-[40ch] text-sm text-steel">
-          No spend recorded yet — completed repairs land here automatically.
-        </p>
-      </div>
-    );
-  }
+function NeedsDecision({ items }: { items: Decision[] }) {
+  const [tab, setTab] = useState<"all" | Decision["category"]>("all");
+  const present = CAT_ORDER.filter((c) => items.some((i) => i.category === c));
+  const shown = tab === "all" ? items : items.filter((i) => i.category === tab);
+  const urgentCount = items.filter((i) => i.urgent).length;
 
   return (
-    <div className="mt-8 flex gap-3">
-      {/* y axis */}
-      <div className="flex h-44 flex-col justify-between text-right text-xs tabular-nums text-faint">
-        <span className="-translate-y-1/2">{compactUsd(max)}</span>
-        <span>{compactUsd(max / 2)}</span>
-        <span className="translate-y-1/2">$0</span>
-      </div>
-      <div className="min-w-0 flex-1">
-        <div className="relative h-44">
-          <div className="absolute inset-x-0 top-0 h-px bg-line" aria-hidden />
-          <div className="absolute inset-x-0 top-1/2 h-px bg-line" aria-hidden />
-          <div className="absolute inset-x-0 bottom-0 h-px bg-line" aria-hidden />
-          <div className="absolute inset-0 flex items-end gap-2 px-1">
-            {trend.map((t) => {
-              const isMax = t.total_cents === max;
-              const pct = (t.total_cents / max) * 100;
-              return (
-                <div key={t.month} className="group flex h-full flex-1 items-end justify-center">
-                  {t.total_cents > 0 && (
-                    <div
-                      className="relative w-full max-w-7 rounded-t bg-amber"
-                      style={{ height: `${pct}%` }}
-                    >
-                      <span
-                        className={`pointer-events-none absolute -top-7 left-1/2 -translate-x-1/2 whitespace-nowrap rounded bg-panel px-1.5 py-0.5 text-xs font-semibold tabular-nums text-ink shadow-(--shadow-card) ${
-                          isMax ? "" : "opacity-0 transition-opacity group-hover:opacity-100"
-                        }`}
-                      >
-                        {fmtUsd(t.total_cents)}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </div>
-        {/* month labels */}
-        <div className="mt-2 flex gap-2 px-1">
-          {trend.map((t) => (
-            <span key={t.month} className="flex-1 text-center text-xs text-steel">
-              {monthLabel(t.month)}
-            </span>
-          ))}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function KpiCard({
-  label, value, sub, href,
-}: {
-  label: string;
-  value: string | number;
-  sub?: React.ReactNode;
-  href?: string;
-}) {
-  const body = (
-    <>
-      <p className="text-sm font-medium text-steel">{label}</p>
-      <p className="display mt-1.5 text-3xl font-bold tabular-nums leading-none">{value}</p>
-      {sub && <div className="mt-2 text-sm">{sub}</div>}
-    </>
-  );
-  if (href) {
-    return (
-      <Link href={href} className="card block p-5 transition-[border-color,box-shadow] hover:border-pine/50 hover:shadow-(--shadow-lift)">
-        {body}
-      </Link>
-    );
-  }
-  return <div className="card p-5">{body}</div>;
-}
-
-/* Open work orders, only what's needed for the to-do list. */
-interface WoLite {
-  id: string;
-  wo_number: number;
-  status: string;
-  unit_number: string | null;
-  trailer_unit: string | null;
-  accepted_quote_id: string | null;
-  quote_count: number;
-}
-
-interface TodoItem {
-  key: string;
-  text: string;
-  sub: string;
-  href: string;
-  urgent: boolean;
-}
-
-function buildTodos(workOrders: WoLite[], deadlines: Analytics["deadlines"]): TodoItem[] {
-  const items: TodoItem[] = [];
-  for (const wo of workOrders) {
-    const unit = wo.unit_number ? `#${wo.unit_number}` : wo.trailer_unit ? `trailer #${wo.trailer_unit}` : "";
-    const href = `/work-orders/${wo.id}`;
-    if (wo.status === "quote_received") {
-      items.push({
-        key: `wo-${wo.id}`,
-        text: wo.accepted_quote_id
-          ? `Approve the quote on WO-${wo.wo_number} (${unit})`
-          : `Review ${wo.quote_count} quote${wo.quote_count === 1 ? "" : "s"} on WO-${wo.wo_number} (${unit})`,
-        sub: "Repair is waiting on your decision",
-        href, urgent: true,
-      });
-    } else if (wo.status === "approved") {
-      items.push({
-        key: `wo-${wo.id}`,
-        text: `Confirm the shop took WO-${wo.wo_number} (${unit})`,
-        sub: "Work starts once the shop confirms receipt",
-        href, urgent: false,
-      });
-    } else if (wo.status === "ready") {
-      items.push({
-        key: `wo-${wo.id}`,
-        text: `Close WO-${wo.wo_number} (${unit}) — upload the invoice`,
-        sub: "The unit is ready at the shop",
-        href, urgent: true,
-      });
-    }
-  }
-  for (const d of deadlines.slice(0, 4)) {
-    items.push({
-      key: `dl-${d.vehicle_id}-${d.title}`,
-      text: `Renew ${d.title.toLowerCase()} for #${d.unit_number}`,
-      sub: d.status === "overdue" ? "Overdue"
-        : d.days_left != null ? `Due in ${d.days_left} days`
-        : d.miles_left != null ? `${Math.round(d.miles_left).toLocaleString()} mi left` : "Due soon",
-      href: `/fleet/${d.vehicle_id}`,
-      urgent: d.status === "overdue",
-    });
-  }
-  return items.sort((a, b) => Number(b.urgent) - Number(a.urgent)).slice(0, 7);
-}
-
-/* Compact Fault codes pill for the dashboard: label + active-count badge.
-   Links to the full /faults page (no modal, no sidebar tab). */
-function FaultCodesPill({ faults }: { faults: FleetFault[] | null }) {
-  const total = faults?.length ?? 0;
-  return (
-    <Link
-      href="/faults"
-      className="inline-flex items-center gap-2 self-start rounded-lg border border-line bg-panel px-3.5 py-2 text-sm font-semibold shadow-(--shadow-card) transition-[border-color,box-shadow] hover:border-pine/50 hover:shadow-(--shadow-lift)"
-    >
-      Fault codes
-      {faults !== null && total > 0 && (
-        <span className="rounded-full bg-danger-wash px-2 py-0.5 text-xs font-bold tabular-nums text-danger">
-          {total}
+    <section className="card p-5">
+      <div className="flex items-center justify-between gap-3">
+        <h3 className="text-lg font-bold">Needs a decision today</h3>
+        <span className="flex items-center gap-2">
+          {urgentCount > 0 && (
+            <span className="rounded-full bg-danger-wash px-2 py-0.5 text-xs font-bold text-danger">{urgentCount} now</span>
+          )}
+          <span className="rounded-full bg-mist px-2 py-0.5 text-xs font-semibold text-steel">{items.length}</span>
         </span>
+      </div>
+
+      {items.length > 0 && (
+        <div className="mt-3 flex flex-wrap gap-1.5">
+          {(["all", ...present] as const).map((c) => {
+            const n = c === "all" ? items.length : items.filter((i) => i.category === c).length;
+            return (
+              <button
+                key={c}
+                onClick={() => setTab(c)}
+                className={`rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                  tab === c ? "bg-charcoal text-white" : "bg-mist text-steel hover:text-ink"
+                }`}
+              >
+                {c === "all" ? "All" : CAT_LABEL[c]} <span className="tabular-nums opacity-70">{n}</span>
+              </button>
+            );
+          })}
+        </div>
       )}
-    </Link>
+
+      {shown.length === 0 ? (
+        <p className="mt-6 rounded-lg border border-dashed border-line bg-mist/50 px-4 py-10 text-center text-sm text-steel">
+          Nothing needs a decision right now. 🎉
+        </p>
+      ) : (
+        <ul className="mt-3 divide-y divide-line">
+          {shown.map((d) => (
+            <li key={d.id} className="flex items-center gap-3 py-3">
+              <UnitChip unit={d.unit} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-sm font-semibold">{d.title}</p>
+                <p className="truncate text-xs text-faint">
+                  {d.driver ? `${d.driver} · ` : ""}{d.detail}
+                </p>
+              </div>
+              <span className={`shrink-0 text-xs font-semibold ${d.urgent ? "text-danger" : "text-faint"}`}>
+                {d.urgent ? "Now" : "Today"}
+              </span>
+              <Link
+                href={d.href}
+                className="shrink-0 rounded-lg border border-line px-2.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-pine/60 hover:text-pine"
+              >
+                {d.action}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
   );
 }
 
 function DashboardInner() {
   const { user } = useAuth();
-  const [data, setData] = useState<Analytics | null>(null);
-  const [workOrders, setWorkOrders] = useState<WoLite[]>([]);
-  const [faults, setFaults] = useState<FleetFault[] | null>(null);
+  const [data, setData] = useState<Today | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(() => {
     setError(null);
-    api<Analytics>("/api/fleet/analytics").then(setData).catch((e) => setError(e instanceof Error ? e.message : "Failed to load"));
-    api<WoLite[]>("/api/fleet/work-orders", { params: { open_only: true } })
-      .then(setWorkOrders)
-      .catch(() => {});
-    api<FleetFault[]>("/api/fleet/faults", { params: { active: true } })
-      .then(setFaults)
-      .catch(() => setFaults([]));
+    api<Today>("/api/fleet/today")
+      .then(setData)
+      .catch((e) => setError(e instanceof Error ? e.message : "Failed to load"));
   }, []);
-
-  useEffect(() => {
-    if (user) load();
-  }, [user, load]);
-
-  const firstName = user?.full_name.split(" ")[0] ?? "";
-  const dateLine = new Date().toLocaleDateString("en-US", {
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-  });
+  useEffect(() => { if (user) load(); }, [user, load]);
 
   if (error) {
     return (
       <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
         <div className="card p-6">
-          <p className="font-semibold">Couldn&apos;t load your fleet overview.</p>
-          <p className="mt-1 text-sm text-steel">
-            The analytics service didn&apos;t respond. Your trucks and repairs are still available from the sidebar.
-          </p>
+          <p className="font-semibold">Couldn&apos;t load today&apos;s board.</p>
+          <p className="mt-1 text-sm text-steel">The service didn&apos;t respond. Your trucks and repairs are still in the sidebar.</p>
           <button className="btn-quiet mt-4 !py-2 text-sm" onClick={load}>Try again</button>
         </div>
       </div>
     );
   }
-
   if (!data) return <Loader />;
 
-  const k = data.kpis;
-  const otherDefects = Math.max(k.open_defects - k.major_defects, 0);
-  const maintTotal = k.maintenance_overdue + k.maintenance_due_soon;
+  const t = data.tiles;
+  const dateLine = new Date().toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" });
+  const fleetLine = `${data.fleet.trucks} truck${data.fleet.trucks === 1 ? "" : "s"}`
+    + (data.fleet.trailers ? ` · ${data.fleet.trailers} trailer${data.fleet.trailers === 1 ? "" : "s"}` : "");
+  const spend = data.spend_month;
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
-      <div>
-        <h2 className="display text-2xl font-bold">
-          {greeting()}, {firstName} 👋
-        </h2>
-        <p className="mt-1 text-sm text-steel">{dateLine} — here&apos;s where your fleet stands.</p>
+      {/* Header */}
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="display text-2xl font-bold">{data.carrier_name} today</h2>
+          <p className="mt-1 text-sm text-steel">{dateLine} · {fleetLine}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <Link href="/pti" className="btn-quiet !py-2 text-sm">Pre-trip board</Link>
+          <Link href="/work-orders/new" className="btn !py-2 text-sm">+ New repair</Link>
+        </div>
       </div>
 
-      {/* KPI row */}
-      <div className="mt-5 grid gap-5 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard
-          label="My trucks"
-          value={k.trucks}
-          sub={k.trucks_in_repair > 0 ? <span className="text-amber-ink">{k.trucks_in_repair} in repair</span> : <span className="text-faint">All on the road</span>}
-        />
-        <KpiCard
-          label="Open issues"
-          value={k.open_defects}
-          sub={
-            k.open_defects > 0 ? (
-              <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="flex items-center gap-1.5 text-danger">
-                  <span className="h-2 w-2 rounded-full bg-danger" aria-hidden />
-                  {k.major_defects} major
-                </span>
-                <span className="flex items-center gap-1.5 text-amber-ink">
-                  <span className="h-2 w-2 rounded-full bg-amber" aria-hidden />
-                  {otherDefects} other
-                </span>
-              </span>
-            ) : (
-              <span className="text-faint">No open defects</span>
-            )
-          }
-        />
-        <KpiCard
-          label="Maintenance"
-          value={maintTotal}
-          href="/fleet"
-          sub={
-            maintTotal > 0 ? (
-              <span>
-                <span className={k.maintenance_overdue > 0 ? "font-semibold text-danger" : "text-faint"}>
-                  {k.maintenance_overdue} overdue
-                </span>
-                <span className="text-faint"> · </span>
-                <span className={k.maintenance_due_soon > 0 ? "font-semibold text-amber-ink" : "text-faint"}>
-                  {k.maintenance_due_soon} due soon
-                </span>
-              </span>
-            ) : (
-              <span className="text-faint">Everything on schedule</span>
-            )
-          }
-        />
-        <KpiCard
-          label="Spend (90 days)"
-          value={fmtUsd(k.spend_period_cents)}
-          sub={<span className="text-faint tabular-nums">{fmtUsd(k.spend_total_cents)} all time</span>}
-        />
+      {/* KPI tiles */}
+      <div className="mt-5 grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Tile icon={I.droplet} label="Oil change overdue" value={t.oil_overdue} href="/fleet"
+              sub={t.oil_overdue > 0 ? <span className="font-semibold text-danger">Service now</span> : <span className="text-faint">None overdue</span>} />
+        <Tile icon={I.gauge} label="Oil due ≤ 1,000 mi" value={t.oil_due_soon} href="/fleet"
+              sub={t.oil_due_soon > 0 ? <span className="font-semibold text-amber-ink">Coming up</span> : <span className="text-faint">None due soon</span>} />
+        <Tile icon={I.clipboard} label="PTI issues unresolved" value={t.pti_unresolved} href="/pti"
+              sub={t.pti_major > 0 ? <span className="font-semibold text-danger">{t.pti_major} major</span> : <span className="text-faint">{t.pti_unresolved > 0 ? "All minor" : "All clear"}</span>} />
+        <Tile icon={I.camera} label="Walk-arounds missing" value={t.walkarounds_missing} href="/pti"
+              sub={<span className="text-faint">{t.walkarounds_total - t.walkarounds_missing}/{t.walkarounds_total} done today</span>} />
+        <Tile icon={I.box} label="Open repair requests" value={t.requests_open} href="/repairs"
+              sub={t.requests_open > 0 ? <span className="font-semibold text-amber-ink">In progress</span> : <span className="text-faint">None open</span>} />
+        <Tile icon={I.doc} label="Documents holding dispatch" value={t.docs_holding} href="/fleet"
+              sub={t.docs_holding > 0 ? <span><span className="font-semibold text-danger">{t.docs_expired} expired</span><span className="text-faint"> · {t.docs_missing} missing a paper</span></span> : <span className="text-faint">All papers on file</span>} />
+        <Tile icon={I.wrench} label="In the shop now" value={t.in_shop_now} href="/work-orders"
+              sub={t.in_shop_now > 0 ? <span className="font-semibold text-amber-ink">Being serviced</span> : <span className="text-faint">Nothing in the shop</span>} />
+        <Tile icon={I.shield} label="Annual DOT due in 30 days" value={t.dot_due_30d} href="/fleet"
+              sub={t.dot_expired > 0 ? <span className="font-semibold text-danger">{t.dot_expired} already expired</span> : <span className="text-faint">None expired</span>} />
       </div>
 
-      {/* Chart + top issues */}
+      {/* Main + rail */}
       <div className="mt-5 grid items-start gap-5 lg:grid-cols-[1fr_320px]">
-        <section className="card p-5">
-          <h3 className="text-lg font-bold">Service cost trend</h3>
-          <SpendTrendChart trend={data.spend_trend} />
-        </section>
+        <NeedsDecision items={data.needs_decision} />
 
         <div className="flex flex-col gap-5">
+          {/* In the shop */}
           <section className="card p-5">
-            <h3 className="text-lg font-bold">Top issue reasons</h3>
-            {data.top_issues.length === 0 ? (
-              <p className="mt-4 text-sm text-steel">No defects recorded.</p>
+            <div className="flex items-baseline justify-between">
+              <h3 className="text-lg font-bold">In the shop</h3>
+              <Link href="/work-orders" className="text-xs font-semibold text-pine hover:underline">Repairs →</Link>
+            </div>
+            {data.in_shop.length === 0 ? (
+              <div className="mt-3 rounded-lg border border-dashed border-line bg-mist/50 px-4 py-8 text-center">
+                <p className="text-sm font-semibold text-ink">Nothing in the shop</p>
+                <p className="mt-1 text-xs text-steel">Open a repair when a unit goes in — it shows up here with its stage.</p>
+                <Link href="/work-orders/new" className="btn-quiet mt-3 inline-block !py-1.5 text-xs">New repair</Link>
+              </div>
             ) : (
-              <ul className="mt-4 space-y-3.5">
-                {data.top_issues.map((issue) => {
-                  const maxCount = Math.max(...data.top_issues.map((i) => i.count), 1);
-                  return (
-                    <li key={issue.label}>
-                      <div className="flex items-baseline justify-between gap-3">
-                        <span className="truncate text-sm text-ink">{issue.label}</span>
-                        <span className="font-semibold tabular-nums">{issue.count}</span>
-                      </div>
-                      <div className="mt-1.5 h-1.5 rounded-full bg-mist">
-                        <div
-                          className="h-1.5 rounded-full bg-pine"
-                          style={{ width: `${(issue.count / maxCount) * 100}%` }}
-                        />
-                      </div>
-                    </li>
-                  );
-                })}
+              <ul className="mt-3 divide-y divide-line">
+                {data.in_shop.map((s) => (
+                  <li key={s.id}>
+                    <Link href={s.href} className="-mx-2 flex items-center gap-2 rounded-lg px-2 py-2.5 transition-colors hover:bg-mist">
+                      <UnitChip unit={s.unit} />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-sm font-medium">{s.shop_name || `WO-${s.wo_number}`}</span>
+                        <span className="block text-xs text-faint">WO-{s.wo_number}</span>
+                      </span>
+                      <span className="shrink-0 rounded-full bg-amber-wash px-2 py-0.5 text-xs font-semibold text-amber-ink">{s.stage}</span>
+                    </Link>
+                  </li>
+                ))}
               </ul>
             )}
           </section>
 
-          <FaultCodesPill faults={faults} />
-        </div>
-      </div>
-
-      {/* To do: everything waiting on the owner, in one list */}
-      {(() => {
-        const todos = buildTodos(workOrders, data.deadlines);
-        if (todos.length === 0) return null;
-        return (
-          <section className="card mt-5 p-5">
-            <div className="flex items-baseline justify-between gap-3">
-              <h3 className="text-lg font-bold">To do</h3>
-              <span className="rounded-full bg-mist px-2.5 py-0.5 text-xs font-semibold text-steel">
-                {todos.length}
-              </span>
+          {/* This month's spend */}
+          <section className="card p-5">
+            <div className="flex items-baseline justify-between">
+              <h3 className="text-lg font-bold">This month&apos;s spend</h3>
+              <span className="text-xs font-semibold uppercase tracking-wide text-faint">{spend.label}</span>
             </div>
-            <ul className="-mx-2 mt-3 grid gap-x-6 sm:grid-cols-2">
-              {todos.map((t) => (
-                <li key={t.key}>
-                  <Link href={t.href}
-                        className="flex items-center justify-between gap-3 rounded-lg px-2 py-2 transition-colors hover:bg-mist">
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-medium">{t.text}</span>
-                      <span className="block text-xs text-faint">{t.sub}</span>
-                    </span>
-                    {t.urgent && (
-                      <span className="shrink-0 rounded bg-cta/10 px-2 py-0.5 text-xs font-semibold text-cta">
-                        action
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              ))}
-            </ul>
+            <dl className="mt-3 space-y-2.5 text-sm">
+              <div className="flex items-center justify-between">
+                <dt className="text-steel">Maintenance</dt>
+                <dd className="font-semibold tabular-nums">{fmtUsd(spend.maintenance_cents)}</dd>
+              </div>
+              <div className="flex items-center justify-between">
+                <dt className="text-steel">Fuel</dt>
+                <dd className="font-semibold tabular-nums">{fmtUsd(spend.fuel_cents)}</dd>
+              </div>
+              <div className="flex items-center justify-between border-t border-line pt-2.5">
+                <dt className="font-semibold">Total</dt>
+                <dd className="display font-bold tabular-nums">{fmtUsd(spend.total_cents)}</dd>
+              </div>
+            </dl>
           </section>
-        );
-      })()}
 
-      {/* Deadlines / defects / requests */}
-      <div className="mt-5 grid items-start gap-5 lg:grid-cols-3">
-        <section className="card p-5">
-          <h3 className="text-lg font-bold">Deadlines</h3>
-          {data.deadlines.length === 0 ? (
-            <p className="mt-4 text-sm text-steel">Nothing due. 🎉</p>
-          ) : (
-            <ul className="-mx-2 mt-3 space-y-0.5">
-              {data.deadlines.map((d, i) => (
-                <li key={`${d.vehicle_id}-${d.title}-${i}`}>
-                  <Link
-                    href={`/fleet/${d.vehicle_id}`}
-                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-2 transition-colors hover:bg-mist"
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <UnitChip unit={d.unit_number} />
-                      <span className="truncate text-sm font-medium">{d.title}</span>
-                    </span>
-                    {d.status === "overdue" ? (
-                      <span className="shrink-0 rounded bg-danger-wash px-2 py-0.5 text-xs font-semibold text-danger">
-                        Overdue
-                      </span>
-                    ) : (
-                      <span className="shrink-0 rounded bg-amber-wash px-2 py-0.5 text-xs font-semibold text-amber-ink">
-                        {d.days_left != null
-                          ? `in ${d.days_left} d`
-                          : d.miles_left != null
-                          ? `${Math.round(d.miles_left).toLocaleString()} mi left`
-                          : "Due soon"}
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="card p-5">
-          <h3 className="text-lg font-bold">Open defects</h3>
-          {data.open_defect_list.length === 0 ? (
-            <p className="mt-4 text-sm text-steel">No open defects. Pre-trip inspections land here.</p>
-          ) : (
-            <ul className="-mx-2 mt-3 space-y-0.5">
-              {data.open_defect_list.map((d) => (
-                <li key={d.id}>
-                  <Link
-                    href={`/fleet/${d.vehicle_id}`}
-                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-2 transition-colors hover:bg-mist"
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <UnitChip unit={d.unit_number} />
-                      <span className="truncate text-sm font-medium">{d.defect_type}</span>
-                    </span>
-                    {d.severity && (
-                      <span
-                        className={`shrink-0 rounded px-2 py-0.5 text-xs font-semibold ${
-                          d.severity === "major" ? "bg-danger-wash text-danger" : "bg-amber-wash text-amber-ink"
-                        }`}
-                      >
-                        {d.severity}
-                      </span>
-                    )}
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-        </section>
-
-        <section className="card p-5">
-          <h3 className="text-lg font-bold">Active requests</h3>
-          {data.active_request_list.length === 0 ? (
-            <div className="mt-4">
-              <p className="text-sm text-steel">No repair requests in flight.</p>
-              <Link href="/map" className="btn-quiet mt-3 !py-2 text-sm">Find a shop</Link>
+          {/* Coming up */}
+          <section className="card p-5">
+            <div className="flex items-baseline justify-between">
+              <h3 className="text-lg font-bold">Coming up</h3>
+              <span className="text-xs font-semibold uppercase tracking-wide text-faint">Next 30 days</span>
             </div>
-          ) : (
-            <ul className="-mx-2 mt-3 space-y-0.5">
-              {data.active_request_list.map((r) => (
-                <li key={r.id}>
-                  <Link
-                    href={`/bookings/${r.id}`}
-                    className="flex items-center justify-between gap-2 rounded-lg px-2 py-2 transition-colors hover:bg-mist"
-                  >
-                    <span className="min-w-0 truncate text-sm font-medium">
-                      {r.issue_description.slice(0, 60)}
-                      {r.issue_description.length > 60 ? "…" : ""}
+            {data.coming_up.length === 0 ? (
+              <p className="mt-3 text-sm text-steel">No papers expiring soon.</p>
+            ) : (
+              <ul className="mt-3 space-y-2.5">
+                {data.coming_up.map((c, i) => (
+                  <li key={`${c.unit}-${c.title}-${i}`} className="flex items-center gap-2 text-sm">
+                    <UnitChip unit={c.unit} />
+                    <span className="min-w-0 flex-1 truncate">{c.title}</span>
+                    <span className={`shrink-0 text-xs font-semibold ${c.days_left <= 7 ? "text-danger" : "text-amber-ink"}`}>
+                      in {c.days_left} d
                     </span>
-                    <StatusBadge status={r.status} />
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
-          <Link href="/repairs" className="mt-3 inline-block text-sm font-medium text-pine hover:underline">
-            All repairs →
-          </Link>
-        </section>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
       </div>
     </div>
   );
@@ -546,7 +322,7 @@ function DashboardInner() {
 
 export default function DashboardPage() {
   return (
-    <AppShell title="Dashboard">
+    <AppShell title="Today">
       <DashboardInner />
     </AppShell>
   );
