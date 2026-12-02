@@ -104,12 +104,16 @@ export default function PtiMiniApp() {
         trucks: [{ id: "t1", unit_number: "104" }, { id: "t2", unit_number: "0989" }],
         trailers: [{ id: "r1", unit_number: "50" }, { id: "r2", unit_number: "77" }],
         checklist: [
-          { key: "gauges", label: "In-cab gauges", desc: "Dash with the engine running — air pressure, oil, warning lights all clear.", example: "/pti/gauges.svg" },
-          { key: "front", label: "Front of truck", desc: "Bumper to windshield, with headlights and signals on.", example: "/pti/front.svg" },
-          { key: "left_steer", label: "Left steer tire", desc: "Front-left tire and wheel — tread, sidewall, and lug nuts.", example: "/pti/left_steer.svg" },
-          { key: "left_drive", label: "Left drive tires", desc: "Both rear tractor tires on the left — no flats, no cuts.", example: "/pti/left_drive.svg" },
-          { key: "rear_trailer", label: "Rear of trailer", desc: "Doors, lights, bumper and license plate at the back.", example: "/pti/rear_trailer.svg" },
-          { key: "coupling", label: "Coupling & fifth wheel", desc: "Fifth wheel, kingpin and air/electric lines.", example: "/pti/coupling.svg" },
+          { key: "gauges", label: "In-cab gauges", desc: "Dash with the engine running — air pressure, oil, warning lights all clear.", example: "/pti/gauges.webp" },
+          { key: "front", label: "Front of truck", desc: "Bumper to windshield, with headlights and signals on.", example: "/pti/front.webp" },
+          { key: "driver_tractor", label: "Driver side of tractor", desc: "The whole left side of the cab — doors, steps, fuel tank, mirrors.", example: "/pti/driver_tractor.webp" },
+          { key: "left_steer", label: "Left steer tire", desc: "Front-left tire and wheel — tread, sidewall, and lug nuts.", example: "/pti/left_steer.webp" },
+          { key: "left_drive", label: "Left drive tires", desc: "Both rear tractor tires on the left — no flats, no cuts.", example: "/pti/left_drive.webp" },
+          { key: "left_trailer", label: "Left trailer tires", desc: "The trailer tires on the left side — tread and inflation.", example: "/pti/left_trailer.webp" },
+          { key: "rear_trailer", label: "Rear of trailer", desc: "Doors, lights, bumper and license plate at the back.", example: "/pti/rear_trailer.webp" },
+          { key: "right_trailer", label: "Right trailer tires", desc: "The trailer tires on the right side — tread and inflation.", example: "/pti/right_trailer.webp" },
+          { key: "right_drive", label: "Right drive tires", desc: "Both rear tractor tires on the right — no flats, no cuts.", example: "/pti/right_drive.webp" },
+          { key: "right_steer", label: "Right steer tire", desc: "Front-right tire and wheel — tread, sidewall, and lug nuts.", example: "/pti/right_steer.webp" },
         ],
       }));
       return;

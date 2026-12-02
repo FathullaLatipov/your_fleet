@@ -145,7 +145,7 @@ def context(t: str | None = Form(None), init_data: str | None = Form(None),
     return {
         "driver_name": ctx.driver_name,
         "checklist": [{"key": i["key"], "label": i["label"], "desc": i.get("desc", ""),
-                       "example": f"/pti/{i['key']}.svg"} for i in tg.PTI_ITEMS],
+                       "example": f"/pti/{i['key']}.webp"} for i in tg.PTI_ITEMS],
         "trucks": [{"id": str(v.id), "unit_number": v.unit_number} for v in trucks],
         "trailers": [{"id": str(t_.id), "unit_number": t_.unit_number} for t_ in trailers],
     }

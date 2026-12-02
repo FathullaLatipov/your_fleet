@@ -41,9 +41,11 @@ VIDEO_TTL = timedelta(minutes=30)
 # needs a self-hosted Bot API server; until then, ask for a shorter clip.
 MAX_TG_VIDEO_BYTES = 20_000_000
 
-# The guided walk-around checklist. Each step carries a short instruction and a
-# reference illustration (served from the frontend at /pti/<key>.svg) so the
-# driver sees what a good photo looks like. Keep `label` <= 64 chars — it becomes
+# The guided walk-around checklist, in circular walk-around order: cab, front,
+# down the driver (left) side front-to-back, around the rear, up the passenger
+# (right) side back-to-front. Each step carries a short instruction and a real
+# reference photo (served from the frontend at /pti/<key>.webp) so the driver
+# sees what a good photo looks like. Keep `label` <= 64 chars — it becomes
 # InspectionDefect.defect_type when the driver flags the item.
 PTI_ITEMS: list[dict] = [
     {"key": "gauges", "label": "In-cab gauges",
@@ -64,8 +66,8 @@ PTI_ITEMS: list[dict] = [
      "desc": "The trailer tires on the right side — tread and inflation."},
     {"key": "right_drive", "label": "Right drive tires",
      "desc": "Both rear tractor tires on the right — no flats, no cuts."},
-    {"key": "coupling", "label": "Coupling & fifth wheel",
-     "desc": "Fifth wheel, kingpin and air/electric lines between tractor and trailer."},
+    {"key": "right_steer", "label": "Right steer tire",
+     "desc": "Front-right tire and wheel — tread, sidewall, and lug nuts."},
 ]
 
 
