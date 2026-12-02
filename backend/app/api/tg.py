@@ -369,10 +369,14 @@ async def submit(background: BackgroundTasks,
     if saved and gemini.is_configured():
         background.add_task(_analyze_pti, pti.id)
     # Post the result back to the chat it was launched from (group or private).
-    if ctx.chat_id:
+    # A video-mode inspection that's still waiting for its clip defers this —
+    # the bot posts the result once the driver sends the walk-around video.
+    awaiting_video = pti.mode == "video" and pti.video_path is None
+    if ctx.chat_id and not awaiting_video:
         background.add_task(_post_back, ctx.chat_id, pti.id, pti.unit_number,
                             driver_name, pti.inspection_type, result, len(defects))
-    return {"ok": True, "result": result, "defects": len(defects), "photos": saved}
+    return {"ok": True, "result": result, "defects": len(defects), "photos": saved,
+            "awaiting_video": awaiting_video}
 
 
 @router.get("/report/{pti_id}")

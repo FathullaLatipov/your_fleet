@@ -97,7 +97,13 @@ services:
       JWT_SECRET: ${YF_JWT_SECRET:?set YF_JWT_SECRET in .env}
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
+      FRONTEND_URL: ${FRONTEND_URL:-https://your-fleet.vercel.app}
       ENVIRONMENT: production
+      # Walk-around videos sent to the bot are written here; the api serves them
+      # from the same volume, so both must point at the same mount.
+      MEDIA_DIR: /app/media
+    volumes:
+      - yourfleet_media:/app/media
 
 volumes:
   yourfleet_pgdata:

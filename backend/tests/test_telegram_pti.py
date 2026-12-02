@@ -15,10 +15,12 @@ from tests.test_fleet import fleet_user
 
 
 class FakeClient:
-    def __init__(self):
+    def __init__(self, file_bytes=b""):
         self.sent = []       # (chat_id, text)
         self.webapps = []    # (chat_id, url)
         self.links = []      # (chat_id, url) from send_link_button
+        self.file_bytes = file_bytes
+        self.downloaded = []  # file_paths requested via download_file
 
     def send_message(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text))
@@ -31,6 +33,13 @@ class FakeClient:
         self.sent.append((chat_id, text))
         self.links.append((chat_id, url))
 
+    def get_file(self, file_id):
+        return {"file_id": file_id, "file_path": "videos/clip_0.mp4"}
+
+    def download_file(self, file_path):
+        self.downloaded.append(file_path)
+        return self.file_bytes
+
     def answer_callback(self, *a, **k):
         pass
 
@@ -38,6 +47,66 @@ class FakeClient:
 def _msg(uid, chat_id, text, uname="rick", chat_type="private"):
     return {"update_id": uid, "message": {"chat": {"id": chat_id, "type": chat_type},
             "from": {"first_name": "Rick", "username": uname}, "text": text}}
+
+
+# A real minimal MP4 container head (ftyp box) so _video_ext accepts it.
+MP4_BYTES = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00moovdata"
+
+
+def _video_msg(uid, chat_id, file_size=1000, mime="video/mp4", chat_type="private"):
+    return {"update_id": uid, "message": {"chat": {"id": chat_id, "type": chat_type},
+            "from": {"first_name": "Rick", "username": "rick"},
+            "video": {"file_id": "vid123", "file_size": file_size, "mime_type": mime}}}
+
+
+def _awaiting_video_pti(db, owner_id, chat_id):
+    pti = PreTripInspection(owner_user_id=owner_id, unit_number="104", driver_name="Rick",
+                            chat_id=chat_id, inspection_type="pre", mode="video",
+                            result="pass", defect_count=0, items=[])
+    db.add(pti); db.commit(); db.refresh(pti)
+    return pti
+
+
+class TestWalkaroundVideo:
+    def test_video_message_attaches_to_awaiting_inspection(self, client, db):
+        u, _ = fleet_user(client, db, "vid1@example.com")
+        db.add(TelegramLink(chat_id=4001, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        pti = _awaiting_video_pti(db, u.id, 4001)
+        fc = FakeClient(file_bytes=MP4_BYTES); states: dict = {}
+        tg.handle_update(db, states, _video_msg(1, 4001), fc)
+        db.refresh(pti)
+        assert pti.video_path and pti.video_path.endswith(".mp4")
+        assert fc.downloaded == ["videos/clip_0.mp4"]
+        assert fc.links and fc.links[0][0] == 4001  # result posted with report link
+
+    def test_video_without_awaiting_inspection_is_handled(self, client, db):
+        u, _ = fleet_user(client, db, "vid2@example.com")
+        db.add(TelegramLink(chat_id=4002, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(file_bytes=MP4_BYTES); states: dict = {}
+        tg.handle_update(db, states, _video_msg(1, 4002), fc)
+        assert fc.sent and not fc.downloaded  # friendly reply, nothing stored
+
+    def test_oversize_video_rejected(self, client, db):
+        u, _ = fleet_user(client, db, "vid3@example.com")
+        db.add(TelegramLink(chat_id=4003, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        pti = _awaiting_video_pti(db, u.id, 4003)
+        fc = FakeClient(file_bytes=MP4_BYTES); states: dict = {}
+        tg.handle_update(db, states, _video_msg(1, 4003, file_size=25_000_000), fc)
+        db.refresh(pti)
+        assert pti.video_path is None and not fc.downloaded
+        assert any("20 MB" in t or "shorter" in t for _, t in fc.sent)
+
+    def test_video_document_with_video_mime_is_accepted(self, client, db):
+        u, _ = fleet_user(client, db, "vid4@example.com")
+        db.add(TelegramLink(chat_id=4004, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        pti = _awaiting_video_pti(db, u.id, 4004)
+        fc = FakeClient(file_bytes=MP4_BYTES); states: dict = {}
+        msg = {"update_id": 1, "message": {"chat": {"id": 4004, "type": "private"},
+               "from": {"first_name": "Rick"},
+               "document": {"file_id": "doc1", "file_size": 2000, "mime_type": "video/quicktime"}}}
+        tg.handle_update(db, states, msg, fc)
+        db.refresh(pti)
+        assert pti.video_path is not None
 
 
 class TestTelegramLinking:

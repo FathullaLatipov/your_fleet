@@ -12,22 +12,34 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
 import os
 import secrets
 import time
+import uuid
 from datetime import timedelta, timezone
+from pathlib import Path
 from urllib.parse import parse_qsl
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import DriverLinkCode, PtiToken, TelegramLink, utcnow
+from app.config import get_settings
+from app.models import DriverLinkCode, PreTripInspection, PtiToken, TelegramLink, utcnow
 
 API = "https://api.telegram.org"
 
 TOKEN_TTL = timedelta(hours=3)
+
+# A driver finishes a video-mode inspection in the mini-app (no file), then sends
+# the walk-around clip to this chat; we attach it to that chat's most recent
+# inspection still waiting for a video, within this window.
+VIDEO_TTL = timedelta(minutes=30)
+# Telegram's cloud Bot API only lets a bot download files up to 20 MB. Bigger
+# needs a self-hosted Bot API server; until then, ask for a shorter clip.
+MAX_TG_VIDEO_BYTES = 20_000_000
 
 # The guided walk-around checklist. Each step carries a short instruction and a
 # reference illustration (served from the frontend at /pti/<key>.svg) so the
@@ -88,6 +100,23 @@ class TelegramClient:
         except httpx.HTTPError:
             pass
 
+    def get_file(self, file_id: str) -> dict | None:
+        """Resolve a file_id to a downloadable file_path (getFile). None on error."""
+        try:
+            return self._call("getFile", {"file_id": file_id}).get("result")
+        except httpx.HTTPError:
+            return None
+
+    def download_file(self, file_path: str) -> bytes:
+        """Download the bytes Telegram stored for a file_path. b'' on error.
+        Telegram caps bot downloads at 20 MB, so this is already bounded."""
+        try:
+            r = httpx.get(f"{API}/file/bot{self._token}/{file_path}", timeout=65)
+            r.raise_for_status()
+            return r.content
+        except httpx.HTTPError:
+            return b""
+
     def send_webapp_button(self, chat_id: int, text: str, button_text: str, url: str) -> None:
         self._call("sendMessage", {
             "chat_id": chat_id, "text": text, "parse_mode": "HTML",
@@ -145,10 +174,89 @@ def _link(db: Session, chat_id: int, code: str, tg_name: str, tg_username: str |
     return link
 
 
+def _video_from_message(msg: dict) -> dict | None:
+    """The video the driver sent, whether as a compressed video or an
+    uncompressed document with a video mime. None if the message has neither."""
+    v = msg.get("video")
+    if isinstance(v, dict) and v.get("file_id"):
+        return v
+    d = msg.get("document")
+    if isinstance(d, dict) and d.get("file_id") and str(d.get("mime_type") or "").startswith("video/"):
+        return d
+    return None
+
+
+def find_awaiting_video(db: Session, chat_id: int) -> PreTripInspection | None:
+    """This chat's most recent video-mode inspection still waiting for its clip."""
+    cutoff = utcnow() - VIDEO_TTL
+    return db.execute(
+        select(PreTripInspection).where(
+            PreTripInspection.chat_id == chat_id,
+            PreTripInspection.mode == "video",
+            PreTripInspection.video_path.is_(None),
+            PreTripInspection.created_at >= cutoff,
+        ).order_by(PreTripInspection.created_at.desc())
+    ).scalars().first()
+
+
+def attach_walkaround(pti: PreTripInspection, content: bytes) -> bool:
+    """Store a downloaded clip on the shared media volume and point the
+    inspection at it. Sniffs the container so only a real video lands on disk."""
+    from app.api.tg import MAX_VIDEO_BYTES, _video_ext  # lazy: avoids import cycle
+    if not content or len(content) > MAX_VIDEO_BYTES:
+        return False
+    ext = _video_ext(content[:16])
+    if ext is None:
+        return False
+    media = Path(get_settings().media_dir) / "pti" / str(pti.id)
+    media.mkdir(parents=True, exist_ok=True)
+    name = f"{uuid.uuid4().hex}.{ext}"
+    (media / name).write_bytes(content)
+    pti.video_path = f"/media/pti/{pti.id}/{name}"
+    return True
+
+
+def post_video_result(client: TelegramClient, pti: PreTripInspection) -> None:
+    """Once the clip is attached, post the inspection result + report link to the
+    chat — the same message a photo inspection posts, just deferred until now."""
+    from app.api.tg import report_sig  # lazy: avoids import cycle
+    base = get_settings().frontend_url.rstrip("/")
+    url = f"{base}/tg/report?id={pti.id}&k={report_sig(pti.id)}"
+    label = "Post-trip" if pti.inspection_type == "post" else "Pre-trip"
+    outcome = "✅ All clear" if pti.result == "pass" else f"⚠️ {pti.defect_count} issue(s) flagged"
+    who = f" · {html.escape(pti.driver_name)}" if pti.driver_name else ""
+    where = f" — Unit #{html.escape(pti.unit_number)}" if pti.unit_number else ""
+    text = f"{outcome}\n<b>{label} inspection done</b>{where}{who}"
+    post_result(client, pti.chat_id, text, url)
+
+
+def _handle_video(db: Session, chat_id: int, vinfo: dict, client: TelegramClient) -> None:
+    pti = find_awaiting_video(db, chat_id)
+    if pti is None:
+        client.send_message(chat_id, "Thanks! I'm not waiting on a video right now. "
+                            "Run <b>/pti</b>, choose Video, finish the steps, then send your clip here.")
+        return
+    size = vinfo.get("file_size") or 0
+    if size and size > MAX_TG_VIDEO_BYTES:
+        client.send_message(chat_id, "That clip is over 20 MB, which is the bot's limit. "
+                            "Please send a shorter or lower-resolution video.")
+        return
+    f = client.get_file(vinfo["file_id"])
+    file_path = (f or {}).get("file_path")
+    if not file_path:
+        client.send_message(chat_id, "I couldn't fetch that video from Telegram. Please send it again.")
+        return
+    if not attach_walkaround(pti, client.download_file(file_path)):
+        client.send_message(chat_id, "That didn't look like a video I can store. Please send an MP4 or MOV clip.")
+        return
+    db.commit()
+    post_video_result(client, pti)
+
+
 def handle_update(db: Session, states: dict, update: dict, client: TelegramClient) -> None:
-    """Handle one Telegram update: connect a driver and launch the Mini App.
-    The inspection itself runs in the web app, so there is no chat checklist.
-    `states` is unused (kept for the worker's call signature)."""
+    """Handle one Telegram update: connect a driver, launch the Mini App, or
+    receive a walk-around video for a video-mode inspection. The photo inspection
+    runs in the web app, so there is no chat checklist. `states` is unused."""
     cb = update.get("callback_query")
     if cb:
         client.answer_callback(cb.get("id", ""))
@@ -157,6 +265,10 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
     if not msg:
         return
     chat_id = msg["chat"]["id"]
+    vinfo = _video_from_message(msg)
+    if vinfo:
+        _handle_video(db, chat_id, vinfo, client)
+        return
     text = (msg.get("text") or "").strip()
     frm = msg.get("from") or {}
     tg_name = ((frm.get("first_name") or "")
