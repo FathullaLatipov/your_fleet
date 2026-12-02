@@ -46,6 +46,9 @@ const Shell = ({ children }: { children: React.ReactNode }) => (
   </div>
 );
 
+/* The driver uploads one clip in the mini-app; this is the hard cap. */
+const MAX_VIDEO_MB = 50;
+
 /* One continuous walk-around video covers all of these, in order. */
 const VIDEO_STEPS: [string, string][] = [
   ["In-cab gauges", "The dash gauges with the air pressure readable — engine running, headlights and four-way flashers on for the walk."],
@@ -75,6 +78,8 @@ export default function PtiMiniApp() {
   const [inspType, setInspType] = useState<"pre" | "post">("pre");
   const [loc, setLoc] = useState<Loc>(null);
   const [locating, setLocating] = useState(false);
+  const [video, setVideo] = useState<File | null>(null);
+  const [videoUrl, setVideoUrl] = useState<string>("");
   const [items, setItems] = useState<Record<string, ItemState>>({});
   const [idx, setIdx] = useState(0);
   const [overall, setOverall] = useState<"" | "all_good" | "found_issue">("");
@@ -184,6 +189,17 @@ export default function PtiMiniApp() {
       { enableHighAccuracy: true, timeout: 10000 });
   };
 
+  const pickVideo = (f: File | null) => {
+    if (!f) return;
+    if (f.size > MAX_VIDEO_MB * 1_000_000) {
+      setError(`That clip is ${(f.size / 1_000_000).toFixed(0)} MB — the limit is ${MAX_VIDEO_MB} MB. Please record a shorter or lower-resolution video.`);
+      return;
+    }
+    setError("");
+    setVideo(f);
+    setVideoUrl((prev) => { if (prev) URL.revokeObjectURL(prev); return URL.createObjectURL(f); });
+  };
+
   const summary = useMemo(() => {
     const flagged = checklist.filter((c) => items[c.key]?.issue);
     const photos = checklist.reduce((n, c) => n + (items[c.key]?.photos.length ?? 0), 0);
@@ -212,6 +228,7 @@ export default function PtiMiniApp() {
         lat: loc?.lat ?? null, lng: loc?.lng ?? null,
         items: payloadItems,
       }));
+      if (mode === "video" && video) fd.append("video", video, video.name || "walkaround.mp4");
       if (mode === "photo") {
         checklist.forEach((c) => {
           items[c.key].photos.forEach((f, i) => fd.append("photos", f, `${c.key}__${i}.jpg`));
@@ -222,9 +239,7 @@ export default function PtiMiniApp() {
       const r = await res.json();
       setDoneResult({ result: r.result, defects: r.defects });
       setStage("done");
-      // Photo mode is finished, so bounce back to the chat. Video mode must stay
-      // open so the driver can read the "now send your clip" instruction.
-      if (mode === "photo") setTimeout(() => { try { tgApp()?.close(); } catch { /* ignore */ } }, 3000);
+      setTimeout(() => { try { tgApp()?.close(); } catch { /* ignore */ } }, 3000);
     } catch { setError("Network error. Please try again."); setSending(false); }
   };
 
@@ -343,7 +358,7 @@ export default function PtiMiniApp() {
       <div className="rd-card mt-2 p-5">
         <h2 className="text-lg font-semibold tracking-tight">Film one walk-around video</h2>
         <p className="mt-1 text-sm rd-muted">
-          Use your phone&apos;s camera app to record one video — in order — covering:
+          Record one video — in order — covering these, then upload it here:
         </p>
 
         <ol className="mt-3 space-y-2">
@@ -356,19 +371,25 @@ export default function PtiMiniApp() {
           ))}
         </ol>
 
-        <div className="mt-4 rounded-lg border p-3" style={{ borderColor: "var(--rd-border)", background: "var(--rd-muted)" }}>
-          <p className="text-sm font-medium">📲 How you send it</p>
-          <p className="mt-1 text-xs rd-muted">
-            Keep it steady and slow — one continuous clip is best. Tap <b>Finish</b> below,
-            then send the video straight to this bot chat. We&apos;ll attach it to the report
-            automatically. (Clips must be under 20&nbsp;MB.)
-          </p>
-        </div>
+        <p className="mt-4 text-xs rd-muted">Keep it steady and slow — one continuous clip, up to {MAX_VIDEO_MB}&nbsp;MB.</p>
+
+        {videoUrl && (
+          <video src={videoUrl} controls playsInline className="mt-3 w-full rounded-lg border" style={{ borderColor: "var(--rd-border)" }} />
+        )}
+
+        <label className="rd-btn-outline mt-3 w-full cursor-pointer">
+          🎥 {video ? "Choose a different video" : "Upload walk-around video"}
+          <input type="file" accept="video/*" className="hidden"
+            onChange={(e) => pickVideo(e.target.files?.[0] ?? null)} />
+        </label>
+        {video && <p className="mt-2 text-center text-xs rd-muted">{video.name} · {(video.size / 1_000_000).toFixed(1)} MB</p>}
+        {error && <p className="mt-2 text-sm font-medium" style={{ color: "var(--rd-destructive)" }}>{error}</p>}
 
         <div className="mt-5 flex gap-2">
           <button className="rd-btn-outline flex-1" onClick={() => setStage("location")}>← Back</button>
-          <button className="rd-btn flex-1" onClick={() => setStage("summary")}>Finish</button>
+          <button className="rd-btn flex-1" disabled={!video} onClick={() => setStage("summary")}>Review</button>
         </div>
+        {!video && <p className="mt-2 text-center text-xs rd-muted">Upload your video to continue.</p>}
       </div>
     </Shell>
   );
@@ -442,7 +463,7 @@ export default function PtiMiniApp() {
           ["Trailer", trailerLabel ? `#${trailerLabel}` : "—"],
           ["Location", loc ? "1 pin" : "Not shared"],
           ...(mode === "video"
-            ? [["Video", "Send to the bot next"]]
+            ? [["Video", video ? `1 clip · ${(video.size / 1_000_000).toFixed(1)} MB` : "Not attached"]]
             : [["Photos", `${summary.photos}`],
                ["Skipped", `${summary.skipped} step${summary.skipped === 1 ? "" : "s"}`]]),
         ] as [string, string][]).map(([k, v]) => (
@@ -493,20 +514,6 @@ export default function PtiMiniApp() {
         onClick={() => { if (mode === "video") { setStage("video"); } else { setIdx(checklist.length - 1); setStage("checklist"); } }}>
         ← Back
       </button>
-    </Shell>
-  );
-
-  if (stage === "done" && mode === "video") return (
-    <Shell>
-      <div className="rd-card p-8 text-center">
-        <p className="text-5xl">📲</p>
-        <p className="mt-3 text-lg font-semibold tracking-tight">One last step</p>
-        <p className="mt-1 text-sm rd-muted">
-          Now send your walk-around video straight to the bot chat. We&apos;ll attach it
-          to this inspection and post the report automatically.
-        </p>
-        <p className="mt-3 text-xs rd-muted">You can close this and switch back to the chat.</p>
-      </div>
     </Shell>
   );
 

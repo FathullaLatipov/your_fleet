@@ -46,7 +46,9 @@ router = APIRouter(prefix="/api/tg", tags=["telegram-webapp"])
 
 MAX_PHOTOS = 60
 MAX_PHOTO_BYTES = 8_000_000
-MAX_VIDEO_BYTES = 64_000_000  # one walk-around clip; see Vercel body-size note in the spec
+MAX_VIDEO_BYTES = 50_000_000  # one walk-around clip uploaded in the mini-app
+# (the Vercel rewrite proxy passes bodies this large through to the VPS — the
+# ~4.5 MB cap is only for Vercel serverless functions, not external rewrites).
 
 
 def _video_ext(head: bytes) -> str | None:
