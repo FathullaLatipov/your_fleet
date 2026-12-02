@@ -228,6 +228,44 @@ def _analyze_pti(pti_id) -> None:
             db.commit()
 
 
+_VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime",
+               "webm": "video/webm", "avi": "video/x-msvideo"}
+
+
+def _analyze_pti_video(pti_id) -> None:
+    """Background: have Gemini review the walk-around video against the checklist
+    and attach per-item defect SUGGESTIONS (a manager still confirms each one).
+    Video-mode inspections carry no per-item photos, so this is their AI pass."""
+    media_root = Path(get_settings().media_dir)
+    with SessionLocal() as db:
+        pti = db.get(PreTripInspection, pti_id)
+        if pti is None or not pti.video_path:
+            return
+        fpath = media_root / pti.video_path.replace("/media/", "", 1)
+        try:
+            content = fpath.read_bytes()
+        except OSError:
+            return
+        mime = _VIDEO_MIME.get(fpath.suffix.lower().lstrip("."), "video/mp4")
+        findings = gemini.analyze_video(content, tg.PTI_ITEMS, mime)
+        if not findings:
+            return
+        # Build the full checklist so the report shows every part; attach the AI
+        # read where Gemini had one. Status stays "ok" — a defect is only a
+        # suggestion until the manager confirms it (same as photo mode).
+        items = []
+        for it in tg.PTI_ITEMS:
+            entry = {"key": it["key"], "label": it["label"],
+                     "status": "ok", "note": "", "photos": []}
+            f = findings.get(it["key"])
+            if f is not None:
+                entry["ai"] = f
+            items.append(entry)
+        pti.items = items
+        flag_modified(pti, "items")
+        db.commit()
+
+
 def _float(v) -> float | None:
     try:
         f = float(v)
@@ -370,9 +408,12 @@ async def submit(background: BackgroundTasks,
     if ctx.token is not None:
         ctx.token.used_at = utcnow()  # one-time: spend the link
     db.commit()
-    # Best-effort AI review of the photos (suggestions only), off the request path.
+    # Best-effort AI review (suggestions only), off the request path: photos for
+    # photo mode, the walk-around video for video mode.
     if saved and gemini.is_configured():
         background.add_task(_analyze_pti, pti.id)
+    if pti.mode == "video" and pti.video_path and gemini.is_configured():
+        background.add_task(_analyze_pti_video, pti.id)
     # Post the result back to the chat it was launched from (group or private).
     # A video-mode inspection that's still waiting for its clip defers this —
     # the bot posts the result once the driver sends the walk-around video.

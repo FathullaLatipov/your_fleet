@@ -9,12 +9,14 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import time
 
 import httpx
 
 from app.config import get_settings
 
-BASE = "https://generativelanguage.googleapis.com/v1beta"
+ROOT = "https://generativelanguage.googleapis.com"
+BASE = f"{ROOT}/v1beta"
 
 _PROMPT = (
     "You are inspecting a commercial truck during a pre/post-trip inspection. "
@@ -76,6 +78,15 @@ def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg")
     severity = out.get("severity")
     if severity not in ("minor", "major"):
         severity = "major" if defect else None
+    return _normalize(out)
+
+
+def _normalize(out: dict) -> dict:
+    """Coerce one Gemini finding into our stable shape."""
+    defect = bool(out.get("defect"))
+    severity = out.get("severity")
+    if severity not in ("minor", "major"):
+        severity = "major" if defect else None
     return {
         "defect": defect,
         "severity": severity,
@@ -83,3 +94,112 @@ def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg")
         "seen": str(out.get("seen") or "")[:120],
         "matches": out.get("matches") is not False,
     }
+
+
+_VIDEO_PROMPT = (
+    "You are a fleet mechanic reviewing a driver's walk-around inspection VIDEO of a "
+    "commercial truck (tractor and, if present, a trailer). The driver pans across the "
+    "vehicle. For EACH part listed below, say what the video actually shows for it and "
+    "whether there is a CLEARLY visible defect or safety issue (leak, flat / low / badly "
+    "worn tire, body or frame damage, cracked light or glass, missing or loose part, etc.). "
+    "Be conservative: only flag a problem that is clearly visible in the video. If a part "
+    "never appears, set matches=false and defect=false.\n"
+    "Parts to check (use these exact keys):\n{items}\n"
+    'Respond ONLY as JSON: {{"items": [{{"key": <one of the keys above>, '
+    '"seen": <short phrase of what the video shows for this part>, '
+    '"matches": <true if the video clearly shows this part>, '
+    '"defect": <true or false>, "severity": <"minor"|"major" or null>, '
+    '"description": <short phrase about the defect, or empty string>}}]}}'
+)
+
+
+def _upload_video(data: bytes, mime: str) -> str | None:
+    """Upload a video to the Gemini File API (resumable) and return its file_uri
+    once it is ACTIVE, else None. Videos exceed the 20 MB inline-request cap, so
+    they must go through the File API before generateContent can reference them."""
+    s = get_settings()
+    try:
+        start = httpx.post(
+            f"{ROOT}/upload/v1beta/files", params={"key": s.gemini_api_key},
+            headers={
+                "X-Goog-Upload-Protocol": "resumable", "X-Goog-Upload-Command": "start",
+                "X-Goog-Upload-Header-Content-Length": str(len(data)),
+                "X-Goog-Upload-Header-Content-Type": mime, "Content-Type": "application/json",
+            },
+            json={"file": {"display_name": "pti-walkaround"}}, timeout=30)
+        up = start.headers.get("x-goog-upload-url")
+        if start.status_code != 200 or not up:
+            log.warning("gemini file upload start failed: %s %s", start.status_code, start.text[:200])
+            return None
+        fin = httpx.post(up, headers={
+            "Content-Length": str(len(data)), "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize"}, content=data, timeout=180)
+        if fin.status_code != 200:
+            log.warning("gemini file upload finalize failed: %s %s", fin.status_code, fin.text[:200])
+            return None
+        f = fin.json().get("file") or {}
+        name, uri, state = f.get("name"), f.get("uri"), f.get("state")
+        # Processing is async; poll until the file is ACTIVE before referencing it.
+        for _ in range(40):
+            if state == "ACTIVE":
+                return uri
+            if state == "FAILED":
+                log.warning("gemini file processing FAILED for %s", name)
+                return None
+            time.sleep(3)
+            g = httpx.get(f"{BASE}/{name}", params={"key": s.gemini_api_key}, timeout=20)
+            fj = g.json()
+            fj = fj.get("file", fj)  # GET may return the resource bare or wrapped
+            state, uri = fj.get("state", state), fj.get("uri", uri)
+        return uri if state == "ACTIVE" else None
+    except httpx.HTTPError as e:
+        log.warning("gemini file upload error: %s", type(e).__name__)
+        return None
+    except (KeyError, ValueError, TypeError) as e:
+        log.warning("gemini file upload unusable response: %r", e)
+        return None
+
+
+def analyze_video(video_bytes: bytes, items: list[dict], mime: str = "video/mp4") -> dict | None:
+    """Review a walk-around inspection video against the checklist. Returns a dict
+    keyed by item key -> normalized finding ({defect, severity, description, seen,
+    matches}), or None if Gemini isn't configured or the call fails. Never raises."""
+    s = get_settings()
+    if not s.gemini_api_key or not video_bytes:
+        return None
+    file_uri = _upload_video(video_bytes, mime)
+    if not file_uri:
+        return None
+    items_txt = "\n".join(f"- {it['key']}: {it['label']}" for it in items)
+    body = {
+        "contents": [{"parts": [
+            {"text": _VIDEO_PROMPT.format(items=items_txt)},
+            {"file_data": {"mime_type": mime, "file_uri": file_uri}},
+        ]}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    try:
+        r = httpx.post(
+            f"{BASE}/models/{s.gemini_model}:generateContent",
+            params={"key": s.gemini_api_key}, json=body, timeout=120)
+        if r.status_code != 200:
+            log.warning("gemini video %s: %s", r.status_code, r.text[:300])
+            return None
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        text = next(p["text"] for p in parts if p.get("text") and not p.get("thought"))
+        out = json.loads(text)
+        rows = out.get("items") if isinstance(out, dict) else out
+        if not isinstance(rows, list):
+            raise ValueError("no items array")
+    except httpx.HTTPError as e:
+        log.warning("gemini video request failed: %s", type(e).__name__)
+        return None
+    except (KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
+        log.warning("gemini video gave an unusable answer: %r", e)
+        return None
+    valid = {it["key"] for it in items}
+    result: dict = {}
+    for row in rows:
+        if isinstance(row, dict) and row.get("key") in valid:
+            result[row["key"]] = _normalize(row)
+    return result or None

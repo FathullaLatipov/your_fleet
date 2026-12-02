@@ -102,6 +102,37 @@ class TestTgWebApp:
         d = db.execute(select(InspectionDefect).where(InspectionDefect.vehicle_id == veh.id)).scalar_one()
         assert d.source == "telegram_pti" and "soft pedal" in (d.comment or "")
 
+    def test_video_analysis_attaches_ai_findings(self, client, db, monkeypatch, tmp_path):
+        from app.api import tg
+        from app.services import telegram as tgsvc
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgvid@example.com")
+        pti = PreTripInspection(owner_user_id=u.id, unit_number="104", driver_name="Rick",
+                                chat_id=909, inspection_type="pre", mode="video",
+                                result="pass", defect_count=0, items=[])
+        db.add(pti); db.commit(); db.refresh(pti)
+        vdir = tmp_path / "pti" / str(pti.id); vdir.mkdir(parents=True)
+        (vdir / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42moovdata")
+        pti.video_path = f"/media/pti/{pti.id}/clip.mp4"; db.commit()
+
+        key = tgsvc.PTI_ITEMS[3]["key"]  # left_steer
+        captured = {}
+        def fake_analyze_video(data, items, mime="video/mp4"):
+            captured["mime"] = mime; captured["n"] = len(items)
+            return {key: {"defect": True, "severity": "major",
+                          "description": "flat left steer", "seen": "a flat tire", "matches": True}}
+        monkeypatch.setattr("app.services.gemini.analyze_video", fake_analyze_video)
+
+        tg._analyze_pti_video(pti.id)
+
+        db.expire_all()
+        pti = db.get(PreTripInspection, pti.id)
+        assert len(pti.items) == len(tgsvc.PTI_ITEMS)       # full checklist built
+        flagged = next(i for i in pti.items if i["key"] == key)
+        assert flagged["ai"]["defect"] is True and flagged["status"] == "ok"  # suggestion, not confirmed
+        assert captured["mime"] == "video/mp4"
+
     def test_submit_all_ok_passes(self, client, db, monkeypatch, tmp_path):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
         monkeypatch.setattr("app.api.tg.get_settings",
