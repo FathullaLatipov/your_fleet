@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
 import json
-import os
 import uuid
 from datetime import timezone
 from pathlib import Path
@@ -125,8 +125,12 @@ def context(t: str | None = Form(None), init_data: str | None = Form(None),
 
 def report_sig(pti_id) -> str:
     """Unguessable signature for a read-only report link, so only the URL the bot
-    posted can open it (no enumeration). Keyed by the server JWT secret."""
-    key = os.environ.get("JWT_SECRET", "").encode()
+    posted can open it (no enumeration). Derived from the server secret with a
+    domain-separation tag so a report signature can't be repurposed as a JWT."""
+    secret = get_settings().jwt_secret
+    if not secret:
+        raise RuntimeError("jwt_secret is not configured")
+    key = hmac.new(secret.encode(), b"pti-report", hashlib.sha256).digest()
     return hmac.new(key, str(pti_id).encode(), hashlib.sha256).hexdigest()[:32]
 
 
@@ -139,13 +143,19 @@ def _post_back(chat_id: int, pti_id, unit: str | None, driver: str | None,
         url = f"{base}/tg/report?id={pti_id}&k={report_sig(pti_id)}"
         label = "Post-trip" if itype == "post" else "Pre-trip"
         outcome = "✅ All clear" if result == "pass" else f"⚠️ {defects} issue(s) flagged"
-        who = f" · {driver}" if driver else ""
-        where = f" — Unit #{unit}" if unit else ""
+        # The message is sent with parse_mode=HTML; escape every value that came
+        # from a driver (name) or free-form field so it can't inject markup.
+        who = f" · {html.escape(driver)}" if driver else ""
+        where = f" — Unit #{html.escape(unit)}" if unit else ""
         text = f"{outcome}\n<b>{label} inspection done</b>{where}{who}"
         _client = tg.make_client()
         tg.post_result(_client, chat_id, text, url)
     except Exception:
         pass
+
+
+AI_PHOTOS_PER_ITEM = 3
+_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 
 
 def _analyze_pti(pti_id) -> None:
@@ -161,17 +171,27 @@ def _analyze_pti(pti_id) -> None:
         for it in items:
             if it.get("status") == "defect":  # driver already flagged it
                 continue
-            photos = it.get("photos") or []
-            if not photos:
-                continue
-            fpath = media_root / photos[0].replace("/media/", "", 1)
-            try:
-                content = fpath.read_bytes()
-            except OSError:
-                continue
-            res = gemini.analyze_photo(content, it.get("label") or it.get("key") or "truck part")
-            if res and res.get("defect"):
-                it["ai"] = res
+            label = it.get("label") or it.get("key") or "truck part"
+            verdict = None
+            for rel in (it.get("photos") or [])[:AI_PHOTOS_PER_ITEM]:
+                fpath = media_root / rel.replace("/media/", "", 1)
+                try:
+                    content = fpath.read_bytes()
+                except OSError:
+                    continue
+                mime = _MIME.get(fpath.suffix.lower().lstrip("."), "image/jpeg")
+                res = gemini.analyze_photo(content, label, mime)
+                if res is None:
+                    continue
+                if verdict is None:
+                    verdict = res
+                if res.get("defect"):
+                    verdict = res  # a flagged photo wins over a clean one
+                    break
+            # Keep the verdict even when it's clean, so the manager can see the
+            # photo was actually reviewed (a defect is still only a suggestion).
+            if verdict is not None:
+                it["ai"] = verdict
                 changed = True
         if changed:
             flag_modified(pti, "items")
@@ -218,8 +238,11 @@ async def submit(background: BackgroundTasks,
         if trailer is None or trailer.owner_user_id != ctx.owner_user_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Trailer not found")
 
-    driver_name = (str(data.get("driver_name"))[:128].strip() or ctx.driver_name) \
-        if data.get("driver_name") else ctx.driver_name
+    # Driver-entered name: drop control chars and angle brackets (defense in depth
+    # — it's also HTML-escaped wherever it's rendered), then fall back to the link.
+    raw_name = "".join(c for c in str(data.get("driver_name") or "")[:128]
+                       if c >= " " and c not in "<>").strip()
+    driver_name = raw_name or ctx.driver_name
     lat, lng = _float(data.get("lat")), _float(data.get("lng"))
 
     norm = []
