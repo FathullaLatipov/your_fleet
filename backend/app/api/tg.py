@@ -91,11 +91,12 @@ class Ctx:
     """Resolved caller: which carrier, which chat, the driver's name, and the
     token row (when opened via a tokenized link) so /submit can mark it used."""
 
-    def __init__(self, owner_user_id, chat_id, driver_name, token):
+    def __init__(self, owner_user_id, chat_id, driver_name, token, tg_user_id=None):
         self.owner_user_id = owner_user_id
         self.chat_id = chat_id
         self.driver_name = driver_name
         self.token = token
+        self.tg_user_id = tg_user_id  # who started the inspection (video sender binding)
 
 
 def _driver(init_data: str, db: Session) -> TelegramLink:
@@ -122,9 +123,11 @@ def _resolve(db: Session, t: str | None, init_data: str | None) -> Ctx:
             exp = exp.replace(tzinfo=timezone.utc)
         if exp < utcnow():
             raise HTTPException(status.HTTP_401_UNAUTHORIZED, "This inspection link has expired")
-        return Ctx(tok.owner_user_id, tok.chat_id, tok.driver_name, tok)
+        return Ctx(tok.owner_user_id, tok.chat_id, tok.driver_name, tok, tok.tg_user_id)
     link = _driver(init_data or "", db)
-    return Ctx(link.owner_user_id, link.chat_id, link.driver_name, None)
+    # A private link's chat_id is the driver's own Telegram user id, so it doubles
+    # as the sender id for binding the walk-around video.
+    return Ctx(link.owner_user_id, link.chat_id, link.driver_name, None, link.chat_id)
 
 
 @router.post("/context")
@@ -302,7 +305,7 @@ async def submit(background: BackgroundTasks,
         owner_user_id=ctx.owner_user_id, vehicle_id=vehicle.id if vehicle else None,
         unit_number=(vehicle.unit_number if vehicle else truck_unit) or None,
         driver_name=driver_name,
-        chat_id=ctx.chat_id,
+        chat_id=ctx.chat_id, tg_user_id=ctx.tg_user_id,
         inspection_type="post" if data.get("inspection_type") == "post" else "pre",
         mode="video" if data.get("mode") == "video" else "photo",
         trailer_id=trailer.id if trailer else None,

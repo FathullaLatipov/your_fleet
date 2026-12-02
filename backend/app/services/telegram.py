@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -186,16 +186,25 @@ def _video_from_message(msg: dict) -> dict | None:
     return None
 
 
-def find_awaiting_video(db: Session, chat_id: int) -> PreTripInspection | None:
-    """This chat's most recent video-mode inspection still waiting for its clip."""
+def find_awaiting_video(db: Session, chat_id: int,
+                        sender_id: int | None = None) -> PreTripInspection | None:
+    """This chat's most recent video-mode inspection still waiting for its clip.
+    When we know who sent the video, only match an inspection the same Telegram
+    user started (or a legacy one with no recorded submitter), so in a group one
+    driver's clip can't attach to another driver's report."""
     cutoff = utcnow() - VIDEO_TTL
+    conds = [
+        PreTripInspection.chat_id == chat_id,
+        PreTripInspection.mode == "video",
+        PreTripInspection.video_path.is_(None),
+        PreTripInspection.created_at >= cutoff,
+    ]
+    if sender_id is not None:
+        conds.append(or_(PreTripInspection.tg_user_id == sender_id,
+                         PreTripInspection.tg_user_id.is_(None)))
     return db.execute(
-        select(PreTripInspection).where(
-            PreTripInspection.chat_id == chat_id,
-            PreTripInspection.mode == "video",
-            PreTripInspection.video_path.is_(None),
-            PreTripInspection.created_at >= cutoff,
-        ).order_by(PreTripInspection.created_at.desc())
+        select(PreTripInspection).where(*conds)
+        .order_by(PreTripInspection.created_at.desc())
     ).scalars().first()
 
 
@@ -230,8 +239,9 @@ def post_video_result(client: TelegramClient, pti: PreTripInspection) -> None:
     post_result(client, pti.chat_id, text, url)
 
 
-def _handle_video(db: Session, chat_id: int, vinfo: dict, client: TelegramClient) -> None:
-    pti = find_awaiting_video(db, chat_id)
+def _handle_video(db: Session, chat_id: int, vinfo: dict, client: TelegramClient,
+                  sender_id: int | None = None) -> None:
+    pti = find_awaiting_video(db, chat_id, sender_id)
     if pti is None:
         client.send_message(chat_id, "Thanks! I'm not waiting on a video right now. "
                             "Run <b>/pti</b>, choose Video, finish the steps, then send your clip here.")
@@ -265,9 +275,10 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
     if not msg:
         return
     chat_id = msg["chat"]["id"]
+    sender_id = (msg.get("from") or {}).get("id")
     vinfo = _video_from_message(msg)
     if vinfo:
-        _handle_video(db, chat_id, vinfo, client)
+        _handle_video(db, chat_id, vinfo, client, sender_id)
         return
     text = (msg.get("text") or "").strip()
     frm = msg.get("from") or {}
@@ -299,7 +310,7 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
         if link is None:
             client.send_message(chat_id, "This chat is not connected yet. Send <b>/start &lt;code&gt;</b> (ask dispatch for the code).")
             return
-        url = make_inspection_link(db, link)
+        url = make_inspection_link(db, link, sender_id)
         is_private = (msg.get("chat") or {}).get("type") == "private"
         if is_private:
             client.send_webapp_button(chat_id, "Tap below to start your inspection 👇",
@@ -312,13 +323,16 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
     client.send_message(chat_id, HELP)
 
 
-def make_inspection_link(db: Session, link: TelegramLink) -> str:
-    """Mint a short-lived one-time token bound to this carrier + chat and return
-    the mini-app URL that carries it. Used for both group and private entry so the
-    page can authorize without Telegram initData (groups have none)."""
+def make_inspection_link(db: Session, link: TelegramLink,
+                         tg_user_id: int | None = None) -> str:
+    """Mint a short-lived one-time token bound to this carrier + chat (and the
+    Telegram user who ran /pti, so a video can be bound to the same person) and
+    return the mini-app URL that carries it. Used for both group and private
+    entry so the page can authorize without Telegram initData (groups have none)."""
     token = secrets.token_urlsafe(24)
     db.add(PtiToken(token=token, owner_user_id=link.owner_user_id, chat_id=link.chat_id,
-                    driver_name=link.driver_name, expires_at=utcnow() + TOKEN_TTL))
+                    tg_user_id=tg_user_id, driver_name=link.driver_name,
+                    expires_at=utcnow() + TOKEN_TTL))
     db.commit()
     return f"{mini_app_url()}?t={token}"
 

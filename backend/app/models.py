@@ -650,6 +650,7 @@ class PtiToken(Base):
     token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
     owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
     chat_id: Mapped[int] = mapped_column(BigInteger)
+    tg_user_id: Mapped[int | None] = mapped_column(BigInteger)  # who ran /pti (sender binding)
     driver_name: Mapped[str] = mapped_column(String(128))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -670,6 +671,7 @@ class PreTripInspection(Base):
     unit_number: Mapped[str | None] = mapped_column(String(32))
     driver_name: Mapped[str | None] = mapped_column(String(128))
     chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    tg_user_id: Mapped[int | None] = mapped_column(BigInteger)  # submitter, for video sender binding
     inspection_type: Mapped[str] = mapped_column(String(8), default="pre")  # pre | post
     mode: Mapped[str] = mapped_column(String(8), default="photo")  # photo | video
     trailer_id: Mapped[uuid.UUID | None] = mapped_column(

@@ -59,10 +59,10 @@ def _video_msg(uid, chat_id, file_size=1000, mime="video/mp4", chat_type="privat
             "video": {"file_id": "vid123", "file_size": file_size, "mime_type": mime}}}
 
 
-def _awaiting_video_pti(db, owner_id, chat_id):
+def _awaiting_video_pti(db, owner_id, chat_id, tg_user_id=None):
     pti = PreTripInspection(owner_user_id=owner_id, unit_number="104", driver_name="Rick",
-                            chat_id=chat_id, inspection_type="pre", mode="video",
-                            result="pass", defect_count=0, items=[])
+                            chat_id=chat_id, tg_user_id=tg_user_id, inspection_type="pre",
+                            mode="video", result="pass", defect_count=0, items=[])
     db.add(pti); db.commit(); db.refresh(pti)
     return pti
 
@@ -95,6 +95,21 @@ class TestWalkaroundVideo:
         db.refresh(pti)
         assert pti.video_path is None and not fc.downloaded
         assert any("20 MB" in t or "shorter" in t for _, t in fc.sent)
+
+    def test_video_in_group_only_attaches_to_same_senders_inspection(self, client, db):
+        # Two drivers have open video inspections in the same group chat. A video
+        # from driver B must not land on driver A's inspection.
+        u, _ = fleet_user(client, db, "vid5@example.com")
+        db.add(TelegramLink(chat_id=-100700, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        a = _awaiting_video_pti(db, u.id, -100700, tg_user_id=111)
+        b = _awaiting_video_pti(db, u.id, -100700, tg_user_id=222)
+        fc = FakeClient(file_bytes=MP4_BYTES); states: dict = {}
+        msg = _video_msg(1, -100700, chat_type="supergroup")
+        msg["message"]["from"]["id"] = 222  # driver B sends the clip
+        tg.handle_update(db, states, msg, fc)
+        db.refresh(a); db.refresh(b)
+        assert b.video_path is not None  # attached to B's inspection
+        assert a.video_path is None      # A's inspection untouched
 
     def test_video_document_with_video_mime_is_accepted(self, client, db):
         u, _ = fleet_user(client, db, "vid4@example.com")
