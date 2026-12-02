@@ -5,8 +5,12 @@ token), not a JWT — the mini app runs inside Telegram, outside our login.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import os
 import uuid
+from datetime import timezone
 from pathlib import Path
 
 from fastapi import (
@@ -25,7 +29,15 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.config import get_settings
 from app.db import SessionLocal, get_db
-from app.models import InspectionDefect, PreTripInspection, TelegramLink, Vehicle, utcnow
+from app.models import (
+    InspectionDefect,
+    PreTripInspection,
+    PtiToken,
+    TelegramLink,
+    Trailer,
+    Vehicle,
+    utcnow,
+)
 from app.services import gemini
 from app.services import telegram as tg
 
@@ -50,6 +62,17 @@ def _image_ext(head: bytes) -> str | None:
     return None
 
 
+class Ctx:
+    """Resolved caller: which carrier, which chat, the driver's name, and the
+    token row (when opened via a tokenized link) so /submit can mark it used."""
+
+    def __init__(self, owner_user_id, chat_id, driver_name, token):
+        self.owner_user_id = owner_user_id
+        self.chat_id = chat_id
+        self.driver_name = driver_name
+        self.token = token
+
+
 def _driver(init_data: str, db: Session) -> TelegramLink:
     u = tg.validate_init_data(init_data)
     if u is None:
@@ -62,18 +85,67 @@ def _driver(init_data: str, db: Session) -> TelegramLink:
     return link
 
 
+def _resolve(db: Session, t: str | None, init_data: str | None) -> Ctx:
+    """Authorize the caller by a one-time link token (group + private) or, when
+    there's no token, by the Telegram WebApp initData (legacy private entry)."""
+    if t:
+        tok = db.execute(select(PtiToken).where(PtiToken.token == t)).scalar_one_or_none()
+        if tok is None or tok.used_at is not None:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid or used inspection link")
+        exp = tok.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=timezone.utc)
+        if exp < utcnow():
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "This inspection link has expired")
+        return Ctx(tok.owner_user_id, tok.chat_id, tok.driver_name, tok)
+    link = _driver(init_data or "", db)
+    return Ctx(link.owner_user_id, link.chat_id, link.driver_name, None)
+
+
 @router.post("/context")
-def context(init_data: str = Form(...), db: Session = Depends(get_db)):
-    link = _driver(init_data, db)
+def context(t: str | None = Form(None), init_data: str | None = Form(None),
+            db: Session = Depends(get_db)):
+    ctx = _resolve(db, t, init_data)
     trucks = db.execute(
-        select(Vehicle).where(Vehicle.owner_user_id == link.owner_user_id)
+        select(Vehicle).where(Vehicle.owner_user_id == ctx.owner_user_id)
         .order_by(Vehicle.unit_number)
     ).scalars().all()
+    trailers = db.execute(
+        select(Trailer).where(Trailer.owner_user_id == ctx.owner_user_id)
+        .order_by(Trailer.unit_number)
+    ).scalars().all()
     return {
-        "driver_name": link.driver_name,
-        "checklist": [{"key": k, "label": label} for k, label in tg.PTI_ITEMS],
+        "driver_name": ctx.driver_name,
+        "checklist": [{"key": i["key"], "label": i["label"], "desc": i.get("desc", ""),
+                       "example": f"/pti/{i['key']}.svg"} for i in tg.PTI_ITEMS],
         "trucks": [{"id": str(v.id), "unit_number": v.unit_number} for v in trucks],
+        "trailers": [{"id": str(t_.id), "unit_number": t_.unit_number} for t_ in trailers],
     }
+
+
+def report_sig(pti_id) -> str:
+    """Unguessable signature for a read-only report link, so only the URL the bot
+    posted can open it (no enumeration). Keyed by the server JWT secret."""
+    key = os.environ.get("JWT_SECRET", "").encode()
+    return hmac.new(key, str(pti_id).encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def _post_back(chat_id: int, pti_id, unit: str | None, driver: str | None,
+               itype: str, result: str, defects: int) -> None:
+    """Best-effort: post the result back to the chat the inspection was launched
+    from, with a link to the read-only report. Never raises into the request."""
+    try:
+        base = get_settings().frontend_url.rstrip("/")  # stubbed in tests -> aborts here
+        url = f"{base}/tg/report?id={pti_id}&k={report_sig(pti_id)}"
+        label = "Post-trip" if itype == "post" else "Pre-trip"
+        outcome = "✅ All clear" if result == "pass" else f"⚠️ {defects} issue(s) flagged"
+        who = f" · {driver}" if driver else ""
+        where = f" — Unit #{unit}" if unit else ""
+        text = f"{outcome}\n<b>{label} inspection done</b>{where}{who}"
+        _client = tg.make_client()
+        tg.post_result(_client, chat_id, text, url)
+    except Exception:
+        pass
 
 
 def _analyze_pti(pti_id) -> None:
@@ -106,12 +178,21 @@ def _analyze_pti(pti_id) -> None:
             db.commit()
 
 
+def _float(v) -> float | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if -90 <= f <= 180 else None  # loose world bounds; None otherwise
+
+
 @router.post("/submit")
 async def submit(background: BackgroundTasks,
-                 init_data: str = Form(...), payload: str = Form(...),
+                 t: str | None = Form(None), init_data: str | None = Form(None),
+                 payload: str = Form(...),
                  photos: list[UploadFile] = File(default=[]),
                  db: Session = Depends(get_db)):
-    link = _driver(init_data, db)
+    ctx = _resolve(db, t, init_data)
     try:
         data = json.loads(payload)
     except ValueError:
@@ -124,8 +205,22 @@ async def submit(background: BackgroundTasks,
             vehicle = db.get(Vehicle, uuid.UUID(str(vid)))
         except ValueError:
             vehicle = None
-        if vehicle is None or vehicle.owner_user_id != link.owner_user_id:
+        if vehicle is None or vehicle.owner_user_id != ctx.owner_user_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Truck not found")
+
+    trailer = None
+    tid = data.get("trailer_id")
+    if tid:
+        try:
+            trailer = db.get(Trailer, uuid.UUID(str(tid)))
+        except ValueError:
+            trailer = None
+        if trailer is None or trailer.owner_user_id != ctx.owner_user_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Trailer not found")
+
+    driver_name = (str(data.get("driver_name"))[:128].strip() or ctx.driver_name) \
+        if data.get("driver_name") else ctx.driver_name
+    lat, lng = _float(data.get("lat")), _float(data.get("lng"))
 
     norm = []
     for it in (data.get("items") or []):
@@ -140,10 +235,15 @@ async def submit(background: BackgroundTasks,
     result = "fail" if (defects or data.get("overall") == "found_issue") else "pass"
 
     pti = PreTripInspection(
-        owner_user_id=link.owner_user_id, vehicle_id=vehicle.id if vehicle else None,
-        unit_number=vehicle.unit_number if vehicle else None, driver_name=link.driver_name,
-        chat_id=link.chat_id,
+        owner_user_id=ctx.owner_user_id, vehicle_id=vehicle.id if vehicle else None,
+        unit_number=vehicle.unit_number if vehicle else None, driver_name=driver_name,
+        chat_id=ctx.chat_id,
         inspection_type="post" if data.get("inspection_type") == "post" else "pre",
+        mode="video" if data.get("mode") == "video" else "photo",
+        trailer_id=trailer.id if trailer else None,
+        trailer_unit=trailer.unit_number if trailer else None,
+        lat=lat, lng=lng,
+        location_label=(str(data.get("location_label"))[:128] if data.get("location_label") else None),
         result=result, defect_count=len(defects), items=norm, performed_at=utcnow(),
     )
     db.add(pti)
@@ -178,8 +278,41 @@ async def submit(background: BackgroundTasks,
             db.add(InspectionDefect(
                 vehicle_id=vehicle.id, source="telegram_pti",
                 defect_type=d["label"][:64], comment=d.get("note") or None, severity="major"))
+    if ctx.token is not None:
+        ctx.token.used_at = utcnow()  # one-time: spend the link
     db.commit()
     # Best-effort AI review of the photos (suggestions only), off the request path.
     if saved and gemini.is_configured():
         background.add_task(_analyze_pti, pti.id)
+    # Post the result back to the chat it was launched from (group or private).
+    if ctx.chat_id:
+        background.add_task(_post_back, ctx.chat_id, pti.id, pti.unit_number,
+                            driver_name, pti.inspection_type, result, len(defects))
     return {"ok": True, "result": result, "defects": len(defects), "photos": saved}
+
+
+@router.get("/report/{pti_id}")
+def report(pti_id: str, k: str, db: Session = Depends(get_db)):
+    """Read-only inspection report opened from the link the bot posts to the chat.
+    No login — authorized by the unguessable signature `k` bound to the id."""
+    try:
+        pid = uuid.UUID(pti_id)
+    except ValueError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
+    if not hmac.compare_digest(k or "", report_sig(pid)):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Bad link")
+    pti = db.get(PreTripInspection, pid)
+    if pti is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
+    return {
+        "unit_number": pti.unit_number,
+        "trailer_unit": pti.trailer_unit,
+        "driver_name": pti.driver_name,
+        "inspection_type": pti.inspection_type,
+        "mode": pti.mode,
+        "result": pti.result,
+        "defect_count": pti.defect_count,
+        "performed_at": pti.performed_at.isoformat() if pti.performed_at else None,
+        "lat": pti.lat, "lng": pti.lng, "location_label": pti.location_label,
+        "items": pti.items or [],
+    }

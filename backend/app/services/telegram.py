@@ -14,29 +14,46 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
-from datetime import timezone
+from datetime import timedelta, timezone
 from urllib.parse import parse_qsl
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import DriverLinkCode, TelegramLink, utcnow
+from app.models import DriverLinkCode, PtiToken, TelegramLink, utcnow
 
 API = "https://api.telegram.org"
 
-# The pre-trip checklist. (key, label) — keep labels <= 64 chars (defect_type).
-PTI_ITEMS: list[tuple[str, str]] = [
-    ("brakes", "Brakes"),
-    ("tires", "Tires & wheels"),
-    ("lights", "Lights & signals"),
-    ("leaks", "Leaks / fluid levels"),
-    ("mirrors", "Mirrors & windshield"),
-    ("wipers", "Wipers & washer"),
-    ("coupling", "Coupling / trailer connection"),
-    ("emergency", "Emergency equipment (triangles, extinguisher)"),
-    ("gauges", "Horn, gauges & warning lights"),
+TOKEN_TTL = timedelta(hours=3)
+
+# The guided walk-around checklist. Each step carries a short instruction and a
+# reference illustration (served from the frontend at /pti/<key>.svg) so the
+# driver sees what a good photo looks like. Keep `label` <= 64 chars — it becomes
+# InspectionDefect.defect_type when the driver flags the item.
+PTI_ITEMS: list[dict] = [
+    {"key": "gauges", "label": "In-cab gauges",
+     "desc": "Dash with the engine running — air pressure, oil, warning lights all clear."},
+    {"key": "front", "label": "Front of truck",
+     "desc": "Bumper to windshield, with headlights and signals on."},
+    {"key": "driver_tractor", "label": "Driver side of tractor",
+     "desc": "The whole left side of the cab — doors, steps, fuel tank, mirrors."},
+    {"key": "left_steer", "label": "Left steer tire",
+     "desc": "Front-left tire and wheel — tread, sidewall, and lug nuts."},
+    {"key": "left_drive", "label": "Left drive tires",
+     "desc": "Both rear tractor tires on the left — no flats, no cuts."},
+    {"key": "left_trailer", "label": "Left trailer tires",
+     "desc": "The trailer tires on the left side — tread and inflation."},
+    {"key": "rear_trailer", "label": "Rear of trailer",
+     "desc": "Doors, lights, bumper and license plate at the back."},
+    {"key": "right_trailer", "label": "Right trailer tires",
+     "desc": "The trailer tires on the right side — tread and inflation."},
+    {"key": "right_drive", "label": "Right drive tires",
+     "desc": "Both rear tractor tires on the right — no flats, no cuts."},
+    {"key": "coupling", "label": "Coupling & fifth wheel",
+     "desc": "Fifth wheel, kingpin and air/electric lines between tractor and trailer."},
 ]
 
 
@@ -75,6 +92,15 @@ class TelegramClient:
         self._call("sendMessage", {
             "chat_id": chat_id, "text": text, "parse_mode": "HTML",
             "reply_markup": {"inline_keyboard": [[{"text": button_text, "web_app": {"url": url}}]]},
+        })
+
+    def send_link_button(self, chat_id: int, text: str, button_text: str, url: str) -> None:
+        """A plain URL button — opens in Telegram's in-app browser. Works in group
+        chats, where a web_app button won't open for every member."""
+        self._call("sendMessage", {
+            "chat_id": chat_id, "text": text, "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+            "reply_markup": {"inline_keyboard": [[{"text": button_text, "url": url}]]},
         })
 
     def set_menu_button(self, text: str, url: str) -> None:
@@ -151,17 +177,50 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
             client.send_message(chat_id, HELP)
         return
 
-    if text == "/pti":
+    # /pti works in a private chat and in a group. In a group, Telegram delivers
+    # "/pti@yourfleet1_bot"; strip the @mention. Reply with a tokenized link
+    # (opens in the in-app browser) — plus a WebApp button in private chats.
+    cmd = text.split()[0].split("@", 1)[0] if text else ""
+    if cmd == "/pti":
         link = db.execute(
             select(TelegramLink).where(TelegramLink.chat_id == chat_id)).scalar_one_or_none()
         if link is None:
-            client.send_message(chat_id, "You're not connected yet. Send <b>/start &lt;code&gt;</b> (ask dispatch).")
+            client.send_message(chat_id, "This chat is not connected yet. Send <b>/start &lt;code&gt;</b> (ask dispatch for the code).")
             return
-        client.send_webapp_button(chat_id, "Tap below to start your inspection 👇",
-                                  "🔧 Start inspection", mini_app_url())
+        url = make_inspection_link(db, link)
+        is_private = (msg.get("chat") or {}).get("type") == "private"
+        if is_private:
+            client.send_webapp_button(chat_id, "Tap below to start your inspection 👇",
+                                      "🔧 Start inspection", url)
+        else:
+            client.send_link_button(chat_id, "Tap below to start your inspection 👇",
+                                    "🔧 Start inspection", url)
         return
 
     client.send_message(chat_id, HELP)
+
+
+def make_inspection_link(db: Session, link: TelegramLink) -> str:
+    """Mint a short-lived one-time token bound to this carrier + chat and return
+    the mini-app URL that carries it. Used for both group and private entry so the
+    page can authorize without Telegram initData (groups have none)."""
+    token = secrets.token_urlsafe(24)
+    db.add(PtiToken(token=token, owner_user_id=link.owner_user_id, chat_id=link.chat_id,
+                    driver_name=link.driver_name, expires_at=utcnow() + TOKEN_TTL))
+    db.commit()
+    return f"{mini_app_url()}?t={token}"
+
+
+def post_result(client: TelegramClient, chat_id: int, text: str, report_url: str | None) -> None:
+    """Post the inspection result back to the chat it was launched from. Best
+    effort — a send failure (bot removed, network) must not fail the submit."""
+    try:
+        if report_url:
+            client.send_link_button(chat_id, text, "📋 Open report", report_url)
+        else:
+            client.send_message(chat_id, text)
+    except httpx.HTTPError:
+        pass
 
 
 def mini_app_url() -> str:

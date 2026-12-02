@@ -637,6 +637,25 @@ class TelegramLink(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class PtiToken(Base):
+    """One-time, short-lived token that authorizes a PTI inspection opened from a
+    tokenized link (`/tg/pti?t=...`). Needed because Telegram WebApp buttons don't
+    open in group chats — there the bot replies with a plain link, and the page
+    has no `initData`. Bound to carrier + chat so it can only write to its own
+    fleet and the result can be posted back to the right chat."""
+
+    __tablename__ = "pti_tokens"
+
+    id: Mapped[uuid.UUID] = pk()
+    token: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"), index=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger)
+    driver_name: Mapped[str] = mapped_column(String(128))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class PreTripInspection(Base):
     """A driver's pre-trip (PTI/DVIR) inspection submitted via the Telegram bot.
     Failed items are also written as InspectionDefect rows (source telegram_pti)
@@ -652,6 +671,13 @@ class PreTripInspection(Base):
     driver_name: Mapped[str | None] = mapped_column(String(128))
     chat_id: Mapped[int | None] = mapped_column(BigInteger)
     inspection_type: Mapped[str] = mapped_column(String(8), default="pre")  # pre | post
+    mode: Mapped[str] = mapped_column(String(8), default="photo")  # photo | video
+    trailer_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("trailers.id", ondelete="SET NULL"))
+    trailer_unit: Mapped[str | None] = mapped_column(String(32))
+    lat: Mapped[float | None] = mapped_column(Float)
+    lng: Mapped[float | None] = mapped_column(Float)
+    location_label: Mapped[str | None] = mapped_column(String(128))
     result: Mapped[str] = mapped_column(String(8))          # pass | fail
     defect_count: Mapped[int] = mapped_column(Integer, default=0)
     items: Mapped[dict] = mapped_column(JSON, default=dict)  # [{key,label,status,note,photos}]

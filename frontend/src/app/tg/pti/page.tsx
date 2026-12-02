@@ -5,10 +5,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 const API = process.env.NEXT_PUBLIC_API_URL ?? "";
 
 interface Truck { id: string; unit_number: string }
-interface Check { key: string; label: string }
-interface Ctx { driver_name: string; trucks: Truck[]; checklist: Check[] }
+interface Trailer { id: string; unit_number: string }
+interface Check { key: string; label: string; desc: string; example: string }
+interface Ctx { driver_name: string; trucks: Truck[]; trailers: Trailer[]; checklist: Check[] }
 
 type ItemState = { photos: File[]; urls: string[]; issue: boolean; note: string; skipped: boolean; done: boolean };
+type Loc = { lat: number; lng: number } | null;
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 function tgApp(): any {
@@ -16,7 +18,6 @@ function tgApp(): any {
   return (window as any).Telegram?.WebApp ?? null;
 }
 
-/* Centered brand lockup (logo mark + wordmark), shadcn/warm-neutral style. */
 function BrandHeader() {
   return (
     <div className="mb-5 flex justify-center">
@@ -36,46 +37,86 @@ function BrandHeader() {
   );
 }
 
+const Shell = ({ children }: { children: React.ReactNode }) => (
+  <div className="rd">
+    <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col px-4 pt-6 pb-12">
+      <BrandHeader />
+      <div className="flex flex-1 flex-col">{children}</div>
+    </main>
+  </div>
+);
+
 export default function PtiMiniApp() {
-  const [stage, setStage] = useState<"loading" | "error" | "setup" | "checklist" | "summary" | "done">("loading");
+  const [stage, setStage] = useState<"loading" | "error" | "setup" | "location" | "checklist" | "summary" | "done">("loading");
   const [error, setError] = useState<string>("");
   const [ctx, setCtx] = useState<Ctx | null>(null);
   const initDataRef = useRef<string>("");
+  const tokenRef = useRef<string>("");
 
+  const [mode, setMode] = useState<"photo">("photo");
+  const [name, setName] = useState<string>("");
   const [truckId, setTruckId] = useState<string>("");
+  const [trailerId, setTrailerId] = useState<string>("");
   const [inspType, setInspType] = useState<"pre" | "post">("pre");
+  const [loc, setLoc] = useState<Loc>(null);
+  const [locating, setLocating] = useState(false);
   const [items, setItems] = useState<Record<string, ItemState>>({});
   const [idx, setIdx] = useState(0);
   const [overall, setOverall] = useState<"" | "all_good" | "found_issue">("");
   const [sending, setSending] = useState(false);
   const [doneResult, setDoneResult] = useState<{ result: string; defects: number } | null>(null);
 
-  // Boot: wait for the Telegram SDK, then load context.
+  const isDemo = () => typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1";
+
+  // Attach whichever credential we have (link token or Telegram initData).
+  const authFields = (fd: FormData) => {
+    if (tokenRef.current) fd.append("t", tokenRef.current);
+    else fd.append("init_data", initDataRef.current);
+  };
+
+  const loadCtx = useCallback((data: Ctx) => {
+    setCtx(data);
+    setName(data.driver_name || "");
+    setItems(Object.fromEntries(data.checklist.map((c) => [c.key,
+      { photos: [], urls: [], issue: false, note: "", skipped: false, done: false }])));
+    setTruckId(data.trucks[0]?.id ?? "");
+    setStage("setup");
+  }, []);
+
   useEffect(() => {
-    // Browser preview (no Telegram): /tg/pti?demo=1 loads a mock checklist so
-    // the whole flow can be reviewed outside Telegram. Harmless — no network.
-    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1") {
-      const mock: Ctx = {
+    if (isDemo()) {
+      queueMicrotask(() => loadCtx({
         driver_name: "Rasulov",
-        trucks: [{ id: "t1", unit_number: "0205" }, { id: "t2", unit_number: "0989" }],
+        trucks: [{ id: "t1", unit_number: "104" }, { id: "t2", unit_number: "0989" }],
+        trailers: [{ id: "r1", unit_number: "50" }, { id: "r2", unit_number: "77" }],
         checklist: [
-          { key: "lights", label: "Lights & reflectors" },
-          { key: "tires", label: "Tires & wheels" },
-          { key: "brakes", label: "Brakes & air lines" },
-          { key: "coupling", label: "Coupling & fifth wheel" },
-          { key: "fluids", label: "Fluids & leaks" },
-          { key: "cab", label: "Cab & safety gear" },
+          { key: "gauges", label: "In-cab gauges", desc: "Dash with the engine running — air pressure, oil, warning lights all clear.", example: "/pti/gauges.svg" },
+          { key: "front", label: "Front of truck", desc: "Bumper to windshield, with headlights and signals on.", example: "/pti/front.svg" },
+          { key: "left_steer", label: "Left steer tire", desc: "Front-left tire and wheel — tread, sidewall, and lug nuts.", example: "/pti/left_steer.svg" },
+          { key: "left_drive", label: "Left drive tires", desc: "Both rear tractor tires on the left — no flats, no cuts.", example: "/pti/left_drive.svg" },
+          { key: "rear_trailer", label: "Rear of trailer", desc: "Doors, lights, bumper and license plate at the back.", example: "/pti/rear_trailer.svg" },
+          { key: "coupling", label: "Coupling & fifth wheel", desc: "Fifth wheel, kingpin and air/electric lines.", example: "/pti/coupling.svg" },
         ],
-      };
-      setCtx(mock);
-      setItems(Object.fromEntries(mock.checklist.map((c) => [c.key,
-        { photos: [], urls: [], issue: false, note: "", skipped: false, done: false }])));
-      setTruckId("t1");
-      setStage("setup");
+      }));
       return;
     }
+    // Tokenized link (works in group chats): /tg/pti?t=<token>.
+    const tok = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("t") : null;
+    const fetchCtx = async () => {
+      try {
+        const fd = new FormData();
+        authFields(fd);
+        const res = await fetch(`${API}/api/tg/context`, { method: "POST", body: fd });
+        if (res.status === 401) { setError("This inspection link is invalid or has expired. Send /pti again."); setStage("error"); return; }
+        if (res.status === 403) { setError("This chat isn't connected yet. Ask dispatch for a connect code."); setStage("error"); return; }
+        if (!res.ok) { setError("Couldn't load your fleet. Try again from the bot."); setStage("error"); return; }
+        loadCtx(await res.json());
+      } catch { setError("Network error. Try again from the bot."); setStage("error"); }
+    };
+    if (tok) { tokenRef.current = tok; fetchCtx(); return; }
+    // No token → fall back to the Telegram WebApp session.
     let tries = 0;
-    const boot = async () => {
+    const boot = () => {
       const tg = tgApp();
       if (!tg) {
         if (tries++ < 40) { setTimeout(boot, 100); return; }
@@ -83,27 +124,13 @@ export default function PtiMiniApp() {
       }
       try { tg.ready(); tg.expand(); } catch { /* ignore */ }
       initDataRef.current = tg.initData || "";
-      if (!initDataRef.current) {
-        setError("Open this from the YourFleet bot in Telegram."); setStage("error"); return;
-      }
-      try {
-        const fd = new FormData();
-        fd.append("init_data", initDataRef.current);
-        const res = await fetch(`${API}/api/tg/context`, { method: "POST", body: fd });
-        if (res.status === 403) { setError("You're not connected yet. Ask dispatch for a connect code."); setStage("error"); return; }
-        if (!res.ok) { setError("Couldn't load your fleet. Try again from the bot."); setStage("error"); return; }
-        const data: Ctx = await res.json();
-        setCtx(data);
-        setItems(Object.fromEntries(data.checklist.map((c) => [c.key,
-          { photos: [], urls: [], issue: false, note: "", skipped: false, done: false }])));
-        setTruckId(data.trucks[0]?.id ?? "");
-        setStage("setup");
-      } catch { setError("Network error. Try again from the bot."); setStage("error"); }
+      if (!initDataRef.current) { setError("Open this from the YourFleet bot in Telegram."); setStage("error"); return; }
+      fetchCtx();
     };
     boot();
-  }, []);
+  }, [loadCtx]);
 
-  const checklist = ctx?.checklist ?? [];
+  const checklist = useMemo(() => ctx?.checklist ?? [], [ctx]);
   const cur = checklist[idx];
   const curState = cur ? items[cur.key] : undefined;
 
@@ -116,8 +143,7 @@ export default function PtiMiniApp() {
     const arr = Array.from(files);
     setItems((m) => ({
       ...m, [key]: {
-        ...m[key],
-        photos: [...m[key].photos, ...arr],
+        ...m[key], photos: [...m[key].photos, ...arr],
         urls: [...m[key].urls, ...arr.map((f) => URL.createObjectURL(f))],
       },
     }));
@@ -129,20 +155,28 @@ export default function PtiMiniApp() {
     else setStage("summary");
   };
 
+  const shareLocation = () => {
+    if (typeof navigator === "undefined" || !navigator.geolocation) { setStage("checklist"); return; }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (p) => { setLoc({ lat: +p.coords.latitude.toFixed(5), lng: +p.coords.longitude.toFixed(5) }); setLocating(false); setStage("checklist"); },
+      () => { setLocating(false); setStage("checklist"); },
+      { enableHighAccuracy: true, timeout: 10000 });
+  };
+
   const summary = useMemo(() => {
     const flagged = checklist.filter((c) => items[c.key]?.issue);
     const photos = checklist.reduce((n, c) => n + (items[c.key]?.photos.length ?? 0), 0);
-    return { flagged, photos };
+    const skipped = checklist.filter((c) => items[c.key]?.skipped).length;
+    return { flagged, photos, skipped };
   }, [checklist, items]);
 
   const send = async () => {
     if (!overall || sending) return;
     setSending(true); setError("");
-    // Browser preview: don't hit the network, just show the done screen.
-    if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("demo") === "1") {
+    if (isDemo()) {
       setDoneResult({ result: overall === "all_good" ? "pass" : "fail", defects: summary.flagged.length });
-      setStage("done");
-      return;
+      setStage("done"); return;
     }
     try {
       const payloadItems = checklist.map((c) => {
@@ -151,8 +185,13 @@ export default function PtiMiniApp() {
         return { key: c.key, label: c.label, status, note: s.issue ? s.note : "" };
       });
       const fd = new FormData();
-      fd.append("init_data", initDataRef.current);
-      fd.append("payload", JSON.stringify({ vehicle_id: truckId || null, inspection_type: inspType, overall, items: payloadItems }));
+      authFields(fd);
+      fd.append("payload", JSON.stringify({
+        vehicle_id: truckId || null, trailer_id: trailerId || null, mode,
+        driver_name: name || null, inspection_type: inspType, overall,
+        lat: loc?.lat ?? null, lng: loc?.lng ?? null,
+        items: payloadItems,
+      }));
       checklist.forEach((c) => {
         items[c.key].photos.forEach((f, i) => fd.append("photos", f, `${c.key}__${i}.jpg`));
       });
@@ -161,21 +200,13 @@ export default function PtiMiniApp() {
       const r = await res.json();
       setDoneResult({ result: r.result, defects: r.defects });
       setStage("done");
-      setTimeout(() => { try { tgApp()?.close(); } catch { /* ignore */ } }, 2500);
+      setTimeout(() => { try { tgApp()?.close(); } catch { /* ignore */ } }, 3000);
     } catch { setError("Network error. Please try again."); setSending(false); }
   };
 
   // ---- render ----
-  const Shell = ({ children }: { children: React.ReactNode }) => (
-    <div className="rd">
-      <main className="mx-auto flex min-h-dvh w-full max-w-md flex-col px-4 pt-6 pb-12">
-        <BrandHeader />
-        <div className="flex flex-1 flex-col">{children}</div>
-      </main>
-    </div>
-  );
-
   const unitLabel = ctx?.trucks.find((t) => t.id === truckId)?.unit_number;
+  const trailerLabel = ctx?.trailers.find((t) => t.id === trailerId)?.unit_number;
 
   if (stage === "loading") return (
     <Shell>
@@ -198,17 +229,8 @@ export default function PtiMiniApp() {
   if (stage === "setup" && ctx) return (
     <Shell>
       <div className="rd-card p-5">
-        <h1 className="text-xl font-semibold tracking-tight">Hi {ctx.driver_name} 👋</h1>
-        <p className="mt-1 text-sm rd-muted">Let&apos;s run your inspection.</p>
-
-        <p className="mt-5 text-sm font-medium">Which truck?</p>
-        {ctx.trucks.length === 0 ? (
-          <p className="mt-2 text-sm rd-muted">No trucks on your fleet yet — ask dispatch.</p>
-        ) : (
-          <select className="rd-field mt-2" value={truckId} onChange={(e) => setTruckId(e.target.value)}>
-            {ctx.trucks.map((t) => <option key={t.id} value={t.id}>#{t.unit_number}</option>)}
-          </select>
-        )}
+        <h1 className="text-xl font-semibold tracking-tight">Let&apos;s run your inspection</h1>
+        <p className="mt-1 text-sm rd-muted">Photos, stamped with time and location.</p>
 
         <p className="mt-5 text-sm font-medium">Which inspection is this?</p>
         <div className="mt-2 grid grid-cols-2 gap-3">
@@ -216,11 +238,8 @@ export default function PtiMiniApp() {
             const sel = inspType === k;
             return (
               <button key={k} onClick={() => setInspType(k)}
-                className="rounded-lg border p-4 text-left transition-colors"
-                style={{
-                  borderColor: sel ? "var(--rd-primary)" : "var(--rd-border)",
-                  background: sel ? "var(--rd-muted)" : "var(--rd-card)",
-                }}>
+                className="rounded-lg border p-3.5 text-left transition-colors"
+                style={{ borderColor: sel ? "var(--rd-primary)" : "var(--rd-border)", background: sel ? "var(--rd-muted)" : "var(--rd-card)" }}>
                 <span className="block text-sm font-semibold">{t}</span>
                 <span className="mt-0.5 block text-xs rd-muted">{s}</span>
               </button>
@@ -228,10 +247,63 @@ export default function PtiMiniApp() {
           })}
         </div>
 
+        <p className="mt-5 text-sm font-medium">How will you capture it?</p>
+        <div className="mt-2 grid grid-cols-2 gap-3">
+          <button onClick={() => setMode("photo")}
+            className="rounded-lg border p-3.5 text-left transition-colors"
+            style={{ borderColor: "var(--rd-primary)", background: "var(--rd-muted)" }}>
+            <span className="block text-sm font-semibold">📷 Photos</span>
+            <span className="mt-0.5 block text-xs rd-muted">A photo of each item</span>
+          </button>
+          <div className="rounded-lg border p-3.5 text-left opacity-55"
+            style={{ borderColor: "var(--rd-border)", background: "var(--rd-card)" }}>
+            <span className="block text-sm font-semibold">🎥 Video</span>
+            <span className="mt-0.5 block text-xs rd-muted">Walk-around · soon</span>
+          </div>
+        </div>
+
+        <p className="mt-5 text-sm font-medium">Your name</p>
+        <input className="rd-field mt-2" value={name} onChange={(e) => setName(e.target.value)}
+          placeholder="First and last name" />
+
+        <div className="mt-5 grid grid-cols-2 gap-3">
+          <div>
+            <p className="text-sm font-medium">Truck</p>
+            {ctx.trucks.length === 0 ? (
+              <p className="mt-2 text-xs rd-muted">No trucks yet — ask dispatch.</p>
+            ) : (
+              <select className="rd-field mt-2" value={truckId} onChange={(e) => setTruckId(e.target.value)}>
+                {ctx.trucks.map((t) => <option key={t.id} value={t.id}>#{t.unit_number}</option>)}
+              </select>
+            )}
+          </div>
+          <div>
+            <p className="text-sm font-medium">Trailer</p>
+            <select className="rd-field mt-2" value={trailerId} onChange={(e) => setTrailerId(e.target.value)}>
+              <option value="">None</option>
+              {ctx.trailers.map((t) => <option key={t.id} value={t.id}>#{t.unit_number}</option>)}
+            </select>
+          </div>
+        </div>
+
         <button className="rd-btn mt-6 w-full" disabled={!truckId}
-          onClick={() => { setIdx(0); setStage("checklist"); }}>
+          onClick={() => { setIdx(0); setStage("location"); }}>
           Start inspection
         </button>
+      </div>
+    </Shell>
+  );
+
+  if (stage === "location") return (
+    <Shell>
+      <div className="rd-card p-6 text-center">
+        <p className="text-3xl">📍</p>
+        <h2 className="mt-3 text-lg font-semibold tracking-tight">Where are you?</h2>
+        <p className="mt-1 text-sm rd-muted">One pin, right now, so your office knows where the truck was. Nothing is tracked after this.</p>
+        <button className="rd-btn mt-5 w-full" disabled={locating} onClick={shareLocation}>
+          {locating ? "Getting location…" : "📍 Share my location"}
+        </button>
+        <button className="mt-3 w-full text-sm rd-muted" onClick={() => setStage("checklist")}>Skip</button>
       </div>
     </Shell>
   );
@@ -240,7 +312,7 @@ export default function PtiMiniApp() {
     <Shell>
       <div className="flex items-center justify-between text-xs rd-muted">
         <span>Step {idx + 1} of {checklist.length}</span>
-        <span>#{unitLabel}</span>
+        <span>#{unitLabel}{trailerLabel ? ` · ⛟ ${trailerLabel}` : ""}</span>
       </div>
       <div className="mt-1.5 h-1.5 overflow-hidden rounded-full" style={{ background: "var(--rd-muted)" }}>
         <div className="h-full rounded-full transition-all" style={{ width: `${(idx / checklist.length) * 100}%`, background: "var(--rd-primary)" }} />
@@ -248,7 +320,12 @@ export default function PtiMiniApp() {
 
       <div className="rd-card mt-4 p-5">
         <h2 className="text-lg font-semibold tracking-tight">{cur.label}</h2>
-        <p className="mt-1 text-sm rd-muted">Take a clear photo, or skip if not applicable.</p>
+        <p className="mt-1 text-sm rd-muted">{cur.desc}</p>
+
+        {/* Reference example so the driver knows what a good photo looks like. */}
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src={cur.example} alt={`${cur.label} example`} className="mt-3 w-full rounded-lg border"
+          style={{ borderColor: "var(--rd-border)" }} />
 
         {curState.urls.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-2">
@@ -287,12 +364,26 @@ export default function PtiMiniApp() {
 
   if (stage === "summary") return (
     <Shell>
-      <h1 className="text-xl font-semibold tracking-tight">Review &amp; send</h1>
-      <p className="mt-1 text-sm rd-muted">
-        #{unitLabel} · {inspType === "pre" ? "Pre-trip" : "Post-trip"} · {summary.photos} photo{summary.photos === 1 ? "" : "s"}
-      </p>
+      <h1 className="text-xl font-semibold tracking-tight">Last look</h1>
+      <p className="mt-1 text-sm rd-muted">Then it goes to your office.</p>
 
-      <ul className="rd-card rd-divide mt-4 overflow-hidden p-0">
+      <dl className="rd-card rd-divide mt-4 overflow-hidden p-0 text-sm">
+        {[
+          ["Inspection", `${inspType === "pre" ? "Pre-trip" : "Post-trip"} · Photos`],
+          ["Driver", name || "—"],
+          ["Truck", unitLabel ? `#${unitLabel}` : "—"],
+          ["Trailer", trailerLabel ? `#${trailerLabel}` : "—"],
+          ["Location", loc ? "1 pin" : "Not shared"],
+          ["Photos", `${summary.photos}`],
+          ["Skipped", `${summary.skipped} step${summary.skipped === 1 ? "" : "s"}`],
+        ].map(([k, v]) => (
+          <div key={k} className="flex items-center justify-between px-4 py-2.5">
+            <dt className="rd-muted">{k}</dt><dd className="font-medium">{v}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <ul className="rd-card rd-divide mt-3 overflow-hidden p-0">
         {checklist.map((c) => {
           const s = items[c.key];
           return (
@@ -319,7 +410,7 @@ export default function PtiMiniApp() {
           className="flex h-16 items-center justify-center rounded-lg border text-sm font-semibold transition-colors"
           style={overall === "found_issue"
             ? { borderColor: "var(--rd-destructive)", background: "var(--rd-destructive-wash)", color: "var(--rd-destructive)" }
-            : { borderColor: "var(--rd-border)", background: "var(--rd-card)" }}>⚠️ Found an issue</button>
+            : { borderColor: "var(--rd-border)", background: "var(--rd-card)" }}>⚠️ Found a problem</button>
       </div>
 
       {error && <p className="mt-3 text-sm font-medium" style={{ color: "var(--rd-destructive)" }}>{error}</p>}
@@ -337,7 +428,7 @@ export default function PtiMiniApp() {
         <p className="text-5xl">{doneResult?.result === "pass" ? "✅" : "⚠️"}</p>
         <p className="mt-3 text-lg font-semibold tracking-tight">Inspection sent</p>
         <p className="mt-1 text-sm rd-muted">
-          {doneResult?.result === "pass" ? "All good — safe travels!"
+          {doneResult?.result === "pass" ? "All good — safe travels! Your group can see this."
             : `${doneResult?.defects} issue(s) reported. Dispatch has been notified.`}
         </p>
       </div>

@@ -3,15 +3,32 @@ import hashlib
 import hmac
 import json
 import time
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
-from app.models import InspectionDefect, PreTripInspection, TelegramLink, Vehicle
+from app.models import (
+    InspectionDefect,
+    PreTripInspection,
+    PtiToken,
+    TelegramLink,
+    Trailer,
+    Vehicle,
+    utcnow,
+)
 from sqlalchemy import select
 from tests.test_api import client  # noqa: F401
 from tests.test_fleet import fleet_user
 
 TOKEN = "123456:TEST_BOT_TOKEN_abcdef"
+
+
+def mint_token(db, owner_id, chat_id=4242, name="Rick", ttl_hours=3):
+    tok = PtiToken(token=f"tok-{chat_id}-{int(time.time()*1000)}", owner_user_id=owner_id,
+                   chat_id=chat_id, driver_name=name,
+                   expires_at=utcnow() + timedelta(hours=ttl_hours))
+    db.add(tok); db.commit()
+    return tok.token
 
 
 def make_init_data(user_id: int, name: str = "Rick") -> str:
@@ -120,3 +137,90 @@ class TestTgWebApp:
         assert all(not i["photos"] for i in pti.items)
         # Nothing written to disk.
         assert not (tmp_path / "pti" / str(pti.id)).exists() or not any((tmp_path / "pti" / str(pti.id)).iterdir())
+
+
+class TestTgTokenFlow:
+    """Tokenized-link entry (group + private): context, submit, report."""
+
+    def test_context_via_token_returns_trucks_and_trailers(self, client, db):
+        u, _ = fleet_user(client, db, "tgt1@example.com")
+        db.add(Vehicle(owner_user_id=u.id, unit_number="104"))
+        db.add(Trailer(owner_user_id=u.id, unit_number="50"))
+        db.commit()
+        tok = mint_token(db, u.id, chat_id=-9001, name="Jay")
+        r = client.post("/api/tg/context", data={"t": tok})
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["driver_name"] == "Jay"
+        assert any(t["unit_number"] == "104" for t in body["trucks"])
+        assert any(t["unit_number"] == "50" for t in body["trailers"])
+        assert body["checklist"][0]["example"].startswith("/pti/")
+
+    def test_context_expired_token_401(self, client, db):
+        u, _ = fleet_user(client, db, "tgt2@example.com")
+        tok = mint_token(db, u.id, chat_id=-9002, ttl_hours=-1)  # already expired
+        r = client.post("/api/tg/context", data={"t": tok})
+        assert r.status_code == 401
+
+    def test_context_forged_token_401(self, client, db):
+        fleet_user(client, db, "tgt3@example.com")
+        r = client.post("/api/tg/context", data={"t": "does-not-exist"})
+        assert r.status_code == 401
+
+    def test_submit_via_token_persists_location_trailer_and_marks_used(
+            self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt4@example.com")
+        veh = Vehicle(owner_user_id=u.id, unit_number="104")
+        trl = Trailer(owner_user_id=u.id, unit_number="50")
+        db.add_all([veh, trl]); db.commit()
+        tok = mint_token(db, u.id, chat_id=-9004, name="Jay")
+        payload = {"vehicle_id": str(veh.id), "trailer_id": str(trl.id), "mode": "photo",
+                   "driver_name": "Jamshid", "inspection_type": "pre", "overall": "all_good",
+                   "lat": 40.71, "lng": -74.0, "location_label": "Newark, NJ",
+                   "items": [{"key": "front", "label": "Front of truck", "status": "ok"}]}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 200, r.text
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.driver_name == "Jamshid" and pti.trailer_unit == "50"
+        assert pti.lat == 40.71 and pti.lng == -74.0 and pti.location_label == "Newark, NJ"
+        # Token spent.
+        spent = db.execute(select(PtiToken).where(PtiToken.token == tok)).scalar_one()
+        assert spent.used_at is not None
+
+    def test_submit_crosstenant_trailer_404(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt5a@example.com")
+        other, _ = fleet_user(client, db, "tgt5b@example.com")
+        their_trailer = Trailer(owner_user_id=other.id, unit_number="99")
+        db.add(their_trailer); db.commit()
+        tok = mint_token(db, u.id, chat_id=-9005)
+        payload = {"trailer_id": str(their_trailer.id), "inspection_type": "pre",
+                   "overall": "all_good", "items": []}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 404
+
+    def test_submit_without_location_ok(self, client, db, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        u, _ = fleet_user(client, db, "tgt6@example.com")
+        tok = mint_token(db, u.id, chat_id=-9006)
+        payload = {"inspection_type": "pre", "overall": "all_good",
+                   "items": [{"key": "front", "label": "Front", "status": "ok"}]}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 200
+        pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
+        assert pti.lat is None and pti.lng is None
+
+    def test_report_valid_and_bad_sig(self, client, db):
+        from app.api.tg import report_sig
+        u, _ = fleet_user(client, db, "tgt7@example.com")
+        pti = PreTripInspection(owner_user_id=u.id, unit_number="104", driver_name="Jay",
+                                inspection_type="pre", result="pass", defect_count=0, items=[])
+        db.add(pti); db.commit()
+        good = client.get(f"/api/tg/report/{pti.id}", params={"k": report_sig(pti.id)})
+        assert good.status_code == 200 and good.json()["unit_number"] == "104"
+        bad = client.get(f"/api/tg/report/{pti.id}", params={"k": "wrong"})
+        assert bad.status_code == 403

@@ -4,6 +4,7 @@ from app.models import (
     DriverLinkCode,
     FleetDriver,
     PreTripInspection,
+    PtiToken,
     TelegramLink,
     Vehicle,
 )
@@ -17,6 +18,7 @@ class FakeClient:
     def __init__(self):
         self.sent = []       # (chat_id, text)
         self.webapps = []    # (chat_id, url)
+        self.links = []      # (chat_id, url) from send_link_button
 
     def send_message(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text))
@@ -25,12 +27,16 @@ class FakeClient:
         self.sent.append((chat_id, text))
         self.webapps.append((chat_id, url))
 
+    def send_link_button(self, chat_id, text, button_text, url):
+        self.sent.append((chat_id, text))
+        self.links.append((chat_id, url))
+
     def answer_callback(self, *a, **k):
         pass
 
 
-def _msg(uid, chat_id, text, uname="rick"):
-    return {"update_id": uid, "message": {"chat": {"id": chat_id},
+def _msg(uid, chat_id, text, uname="rick", chat_type="private"):
+    return {"update_id": uid, "message": {"chat": {"id": chat_id, "type": chat_type},
             "from": {"first_name": "Rick", "username": uname}, "text": text}}
 
 
@@ -108,3 +114,22 @@ class TestTelegramLinking:
         db.add(drv); db.commit()
         r = client.post("/api/fleet/telegram/link-code", headers=h1, json={"driver_id": str(drv.id)})
         assert r.status_code == 404
+
+    def test_pti_private_mints_token_and_offers_webapp(self, client, db):
+        u, _ = fleet_user(client, db, "tg8@example.com")
+        db.add(TelegramLink(chat_id=707, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 707, "/pti"), fc)
+        tok = db.execute(select(PtiToken).where(PtiToken.owner_user_id == u.id)).scalar_one()
+        assert tok.chat_id == 707 and tok.used_at is None
+        assert fc.webapps and f"t={tok.token}" in fc.webapps[0][1]  # link carries the token
+
+    def test_pti_in_group_with_mention_sends_link(self, client, db):
+        u, _ = fleet_user(client, db, "tg9@example.com")
+        db.add(TelegramLink(chat_id=-100500, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, -100500, "/pti@yourfleet1_bot", chat_type="supergroup"), fc)
+        tok = db.execute(select(PtiToken).where(PtiToken.owner_user_id == u.id)).scalar_one()
+        # In a group the bot posts a plain URL link (not a web_app button).
+        assert fc.links and f"t={tok.token}" in fc.links[0][1]
+        assert not fc.webapps
