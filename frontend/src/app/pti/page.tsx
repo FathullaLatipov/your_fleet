@@ -10,7 +10,12 @@ import { useAuth } from "@/lib/auth";
 
 const MEDIA = process.env.NEXT_PUBLIC_API_URL ?? "";
 
-interface AiSuggestion { defect: boolean; severity: string | null; description: string }
+/* Gemini's read of an item's photo. Kept even when clean, so a reviewed photo
+   is distinguishable from one the AI never looked at. */
+interface AiSuggestion {
+  defect: boolean; severity: string | null; description: string;
+  seen?: string; matches?: boolean;
+}
 interface PtiItem { key: string; label: string; status: string; note: string; photos?: string[]; ai?: AiSuggestion }
 interface Pti {
   id: string;
@@ -96,6 +101,18 @@ function PtiCard({ p, reload }: { p: Pti; reload: () => void }) {
                     </a>
                   ))}
                 </div>
+              )}
+              {i.ai && !i.ai.defect && (
+                <p className="mt-1.5 text-xs text-steel">
+                  {i.ai.matches === false ? (
+                    <span className="font-semibold text-amber-ink">
+                      AI: photo may not show {i.label.toLowerCase()}
+                    </span>
+                  ) : (
+                    <span className="font-semibold text-pine">AI checked: no visible issues</span>
+                  )}
+                  {i.ai.seen && <span> · sees {i.ai.seen}</span>}
+                </p>
               )}
               {i.ai?.defect && (
                 <div className="mt-1.5 rounded-lg border border-amber/40 bg-amber-wash/50 p-2.5">
