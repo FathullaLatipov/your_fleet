@@ -41,6 +41,17 @@ class TestApprovalFlow:
             "email": "bad@example.com", "password": "password123"})
         assert r.status_code == 403 and "wasn't approved" in r.json()["detail"].lower()
 
+    def test_reject_invalidates_an_existing_token(self, client, db):
+        # Approved user logs in and holds a token, then gets rejected — the
+        # token must stop working on the very next request, not at expiry.
+        member = make_user(db, "live@example.com")  # approved by default
+        hm = login(client, "live@example.com")
+        assert client.get("/api/auth/me", headers=hm).status_code == 200
+        make_user(db, "boss-r@example.com", role=UserRole.SUPERADMIN)
+        hs = login(client, "boss-r@example.com")
+        assert client.post(f"/api/admin/users/{member.id}/reject", headers=hs).status_code == 200
+        assert client.get("/api/auth/me", headers=hm).status_code == 403
+
     def test_suspend_blocks_an_approved_user(self, client, db):
         make_user(db, "member@example.com")  # DB users are approved by default
         make_user(db, "boss3@example.com", role=UserRole.SUPERADMIN)
