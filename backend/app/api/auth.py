@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
-from app.models import User, utcnow
+from app.models import User, UserApprovalStatus, utcnow
 from app.rate_limit import rate_limit
 from app.schemas import (
     ForgotPasswordIn, LoginIn, RegisterIn, ResendCodeIn, ResetPasswordIn, TokenOut, UserOut,
@@ -24,6 +24,23 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 CODE_TTL_MINUTES = 15
 MAX_VERIFY_ATTEMPTS = 8
+
+
+def _ensure_approved(user: User) -> None:
+    """Guard the login gate: no token is issued until a superadmin approves.
+
+    Called from every token-issuing path (login, verify-email, reset-password)
+    so email verification or a password reset can't sneak a pending user in.
+    """
+    if user.approval_status == UserApprovalStatus.APPROVED:
+        return
+    if user.approval_status == UserApprovalStatus.REJECTED:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Your account request wasn't approved. Contact support if you think this is a mistake.")
+    raise HTTPException(
+        status.HTTP_403_FORBIDDEN,
+        "Your account is awaiting approval. We'll grant access shortly.")
 
 
 def _code_hash(user_id, code: str) -> str:
@@ -70,6 +87,8 @@ def register(body: RegisterIn, request: Request, db: Session = Depends(get_db)):
         mc_number=(body.mc_number or "").strip() or None,
         dot_number=(body.dot_number or "").strip() or None,
         role=body.role,
+        # Open sign-ups wait for a superadmin to grant access.
+        approval_status=UserApprovalStatus.PENDING,
     )
     if email_service.is_configured():
         db.add(user)
@@ -93,6 +112,7 @@ def verify_email(body: VerifyEmailIn, request: Request, db: Session = Depends(ge
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No account with this email")
     if user.email_verified_at is not None:
+        _ensure_approved(user)
         return TokenOut(access_token=create_access_token(user))
     if user.verify_code_hash is None or user.verify_expires_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT,
@@ -110,6 +130,7 @@ def verify_email(body: VerifyEmailIn, request: Request, db: Session = Depends(ge
     user.verify_code_hash = None
     user.verify_expires_at = None
     db.commit()
+    _ensure_approved(user)
     return TokenOut(access_token=create_access_token(user))
 
 
@@ -135,6 +156,7 @@ def login(body: LoginIn, request: Request, db: Session = Depends(get_db)):
     if user.email_verified_at is None and email_service.is_configured():
         raise HTTPException(status.HTTP_403_FORBIDDEN,
                             "Email not verified - enter the code we sent you")
+    _ensure_approved(user)
     return TokenOut(access_token=create_access_token(user))
 
 
@@ -179,6 +201,7 @@ def reset_password(body: ResetPasswordIn, request: Request, db: Session = Depend
         user.verify_code_hash = None
         user.verify_expires_at = None
     db.commit()
+    _ensure_approved(user)
     return TokenOut(access_token=create_access_token(user))
 
 

@@ -344,6 +344,40 @@ def cmd_create_admin(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_make_superadmin(args: argparse.Namespace) -> int:
+    """Promote an existing account to superadmin (or create one), approved+active.
+
+    Run once on the VPS to bootstrap the first superadmin, who can then grant
+    access to everyone else from the admin panel.
+    """
+    from app.models import User, UserApprovalStatus, UserRole, utcnow
+    from app.security import hash_password
+    from sqlalchemy import select
+
+    email = args.email.lower()
+    with SessionLocal() as db:
+        user = db.execute(select(User).where(User.email == email)).scalar_one_or_none()
+        if user is None:
+            password = args.password or getpass.getpass("Superadmin password: ")
+            if len(password) < 8:
+                print("Password must be at least 8 characters.", file=sys.stderr)
+                return 1
+            user = User(email=email, password_hash=hash_password(password),
+                        full_name=args.name)
+            user.email_verified_at = utcnow()
+            db.add(user)
+            created = True
+        else:
+            created = False
+        user.role = UserRole.SUPERADMIN
+        user.approval_status = UserApprovalStatus.APPROVED
+        user.approved_at = utcnow()
+        user.is_active = True
+        db.commit()
+    print(f"Superadmin {'created' if created else 'set'}: {email}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -425,6 +459,15 @@ def main() -> int:
     p_adm.add_argument("--name", default="Platform Admin")
     p_adm.add_argument("--password", default=None, help="Omit to be prompted securely")
     p_adm.set_defaults(func=cmd_create_admin)
+
+    p_su = sub.add_parser("make-superadmin",
+                          help="Promote an account (or create one) to superadmin")
+    p_su.add_argument("email")
+    p_su.add_argument("--name", default="Superadmin",
+                      help="Only used when the account doesn't exist yet")
+    p_su.add_argument("--password", default=None,
+                      help="Only used when creating; omit to be prompted securely")
+    p_su.set_defaults(func=cmd_make_superadmin)
 
     args = parser.parse_args()
     return args.func(args)

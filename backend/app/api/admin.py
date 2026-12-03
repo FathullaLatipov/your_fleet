@@ -1,9 +1,9 @@
 """Platform-administrator endpoints. All require the admin role."""
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
@@ -25,10 +25,14 @@ from app.models import (
     Review,
     ReviewStatus,
     User,
+    UserApprovalStatus,
     UserRole,
     utcnow,
 )
-from app.schemas import BookingOut, ClaimOut, DuplicateCandidateOut, OfferOut, ReviewOut
+from app.schemas import (
+    BookingOut, ClaimOut, DuplicateCandidateOut, OfferOut, ReviewOut,
+    SetActiveIn, SetRoleIn, UserAdminOut,
+)
 from app.security import require_roles
 from app.services.notifications import notify
 
@@ -40,6 +44,10 @@ router = APIRouter(
 
 
 def _admin(user: User = Depends(require_roles(UserRole.ADMIN))) -> User:
+    return user
+
+
+def _superadmin(user: User = Depends(require_roles(UserRole.SUPERADMIN))) -> User:
     return user
 
 
@@ -302,3 +310,135 @@ def stats(db: Session = Depends(get_db)):
                                    .where(Booking.status == BookingStatus.DISPUTED)),
         "users": count(select(func.count(User.id))),
     }
+
+
+# ----------------------------------------------- superadmin: user access
+#
+# These manage who can log in. They're gated to SUPERADMIN specifically (the
+# router-level gate only requires ADMIN, which superadmin passes as a superset,
+# but a plain admin must not reach these), via the _superadmin dependency.
+
+@router.get("/users", response_model=list[UserAdminOut])
+def list_users(
+    _: User = Depends(_superadmin),
+    db: Session = Depends(get_db),
+    status: UserApprovalStatus | None = Query(default=None),
+    role: UserRole | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=200),
+    suspended: bool | None = Query(default=None),
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    stmt = select(User)
+    if status is not None:
+        stmt = stmt.where(User.approval_status == status)
+    if role is not None:
+        stmt = stmt.where(User.role == role)
+    if suspended is not None:
+        stmt = stmt.where(User.is_active.is_(not suspended))
+    if q:
+        like = f"%{q.strip().lower()}%"
+        stmt = stmt.where(or_(
+            func.lower(User.email).like(like),
+            func.lower(User.full_name).like(like),
+            func.lower(func.coalesce(User.carrier_name, "")).like(like),
+        ))
+    stmt = stmt.order_by(User.created_at.desc()).limit(limit)
+    return [UserAdminOut.from_user(u) for u in db.execute(stmt).scalars().all()]
+
+
+@router.get("/users/pending-count")
+def pending_users_count(_: User = Depends(_superadmin), db: Session = Depends(get_db)):
+    n = db.execute(
+        select(func.count(User.id))
+        .where(User.approval_status == UserApprovalStatus.PENDING)
+    ).scalar_one()
+    return {"pending": n}
+
+
+def _get_user(db: Session, user_id: uuid.UUID) -> User:
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
+    return user
+
+
+@router.post("/users/{user_id}/approve", response_model=UserAdminOut)
+def approve_user(
+    user_id: uuid.UUID,
+    admin: User = Depends(_superadmin),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(db, user_id)
+    user.approval_status = UserApprovalStatus.APPROVED
+    user.approved_at = utcnow()
+    user.approved_by = admin.id
+    db.add(AuditLog(actor_id=admin.id, action="user.approve", entity_type="user",
+                    entity_id=str(user.id)))
+    db.commit()
+    db.refresh(user)
+    return UserAdminOut.from_user(user)
+
+
+@router.post("/users/{user_id}/reject", response_model=UserAdminOut)
+def reject_user(
+    user_id: uuid.UUID,
+    admin: User = Depends(_superadmin),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(db, user_id)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't reject your own account")
+    user.approval_status = UserApprovalStatus.REJECTED
+    user.approved_at = utcnow()
+    user.approved_by = admin.id
+    db.add(AuditLog(actor_id=admin.id, action="user.reject", entity_type="user",
+                    entity_id=str(user.id)))
+    db.commit()
+    db.refresh(user)
+    return UserAdminOut.from_user(user)
+
+
+@router.post("/users/{user_id}/active", response_model=UserAdminOut)
+def set_user_active(
+    user_id: uuid.UUID,
+    body: SetActiveIn,
+    admin: User = Depends(_superadmin),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(db, user_id)
+    if user.id == admin.id and not body.active:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't suspend your own account")
+    user.is_active = body.active
+    db.add(AuditLog(actor_id=admin.id,
+                    action="user.restore" if body.active else "user.suspend",
+                    entity_type="user", entity_id=str(user.id)))
+    db.commit()
+    db.refresh(user)
+    return UserAdminOut.from_user(user)
+
+
+@router.post("/users/{user_id}/role", response_model=UserAdminOut)
+def set_user_role(
+    user_id: uuid.UUID,
+    body: SetRoleIn,
+    admin: User = Depends(_superadmin),
+    db: Session = Depends(get_db),
+):
+    user = _get_user(db, user_id)
+    if user.id == admin.id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "You can't change your own role")
+    # Don't strip away the last superadmin.
+    if user.role is UserRole.SUPERADMIN and body.role is not UserRole.SUPERADMIN:
+        others = db.execute(
+            select(func.count(User.id))
+            .where(User.role == UserRole.SUPERADMIN, User.id != user.id)
+        ).scalar_one()
+        if others == 0:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                                "This is the last superadmin - promote someone else first")
+    user.role = body.role
+    db.add(AuditLog(actor_id=admin.id, action="user.role", entity_type="user",
+                    entity_id=str(user.id), data={"role": body.role.value}))
+    db.commit()
+    db.refresh(user)
+    return UserAdminOut.from_user(user)

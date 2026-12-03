@@ -104,6 +104,10 @@ def get_current_user(
 
 def require_roles(*roles: UserRole):
     def dependency(user: User = Depends(get_current_user)) -> User:
+        # Superadmin is a superset: it satisfies any role gate (incl. /admin),
+        # unless the gate is explicitly superadmin-only (then it's in `roles`).
+        if user.role is UserRole.SUPERADMIN:
+            return user
         if user.role not in roles:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "Insufficient permissions")
         return user

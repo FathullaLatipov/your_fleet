@@ -27,6 +27,9 @@ function RegisterInner() {
   const [verifyFor, setVerifyFor] = useState<string | null>(params.get("verify"));
   const [code, setCode] = useState("");
   const [resendIn, setResendIn] = useState(0);
+  // New sign-ups wait for a superadmin to grant access — shown after a
+  // successful registration (and after email verification, if email is on).
+  const [awaiting, setAwaiting] = useState(false);
 
   useEffect(() => {
     if (resendIn <= 0) return;
@@ -44,7 +47,8 @@ function RegisterInner() {
     setBusy(true);
     setError(null);
     try {
-      const created = await api<{ email_verified_at: string | null }>("/api/auth/register", {
+      const created = await api<{ email_verified_at: string | null; approval_status: string }>(
+        "/api/auth/register", {
         method: "POST",
         body: {
           email, password, full_name: fullName, phone: phone || null, role,
@@ -56,6 +60,13 @@ function RegisterInner() {
         // A code is on its way to the inbox — switch to the verify step.
         setVerifyFor(email);
         setResendIn(30);
+        setBusy(false);
+        return;
+      }
+      // Email already verified (email sending is off), but a superadmin still
+      // has to grant access — don't try to log in.
+      if (created.approval_status !== "approved") {
+        setAwaiting(true);
         setBusy(false);
         return;
       }
@@ -82,7 +93,15 @@ function RegisterInner() {
       });
       finish(res.access_token);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Verification failed");
+      const msg = err instanceof Error ? err.message : "Verification failed";
+      // The code was right but the account still needs approval — the email is
+      // now verified; show the awaiting-approval screen instead of an error.
+      if (/awaiting approval|wasn't approved/i.test(msg)) {
+        setAwaiting(true);
+        setBusy(false);
+        return;
+      }
+      setError(msg);
       setBusy(false);
     }
   }
@@ -96,6 +115,25 @@ function RegisterInner() {
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't resend the code");
     }
+  }
+
+  if (awaiting) {
+    return (
+      <div className="mx-auto max-w-md px-4 py-16 text-center">
+        <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-pine/10">
+          <svg viewBox="0 0 24 24" className="h-7 w-7 text-pine" fill="none"
+               stroke="currentColor" strokeWidth={2} aria-hidden>
+            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+          </svg>
+        </div>
+        <h1 className="mt-4 text-2xl font-bold">Thanks for signing up</h1>
+        <p className="mt-2 text-steel">
+          Your account is under review. A team member will grant access shortly —
+          you&apos;ll be able to sign in once it&apos;s approved.
+        </p>
+        <Link href="/" className="btn mt-6 inline-block">Back to home</Link>
+      </div>
+    );
   }
 
   if (verifyFor) {

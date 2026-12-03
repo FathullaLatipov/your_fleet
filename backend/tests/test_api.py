@@ -59,14 +59,35 @@ def login(client, email, password="password123"):
     return {"Authorization": f"Bearer {r.json()['access_token']}"}
 
 
+def approve(db, email):
+    """Flip an API-registered account to APPROVED (registration lands PENDING)."""
+    from app.models import UserApprovalStatus
+
+    u = db.execute(select(User).where(User.email == email.lower())).scalar_one()
+    u.approval_status = UserApprovalStatus.APPROVED
+    db.commit()
+    return u
+
+
 class TestAuth:
-    def test_register_login_me(self, client):
+    def test_register_login_me(self, client, db):
         r = client.post("/api/auth/register", json={
             "email": "d1@example.com", "password": "password123",
             "full_name": "Driver One", "role": "driver"})
         assert r.status_code == 201
+        assert r.json()["approval_status"] == "pending"
+        approve(db, "d1@example.com")
         h = login(client, "d1@example.com")
         assert client.get("/api/auth/me", headers=h).json()["email"] == "d1@example.com"
+
+    def test_registration_is_pending_and_login_blocked(self, client, db):
+        client.post("/api/auth/register", json={
+            "email": "waiting@example.com", "password": "password123",
+            "full_name": "Waiting", "role": "driver"})
+        r = client.post("/api/auth/login",
+                        json={"email": "waiting@example.com", "password": "password123"})
+        assert r.status_code == 403
+        assert "awaiting approval" in r.json()["detail"].lower()
 
     def test_cannot_register_admin(self, client):
         r = client.post("/api/auth/register", json={
@@ -392,6 +413,7 @@ class TestCarrierIdentity:
         body = r.json()
         assert body["carrier_name"] == "VKL TRUCKING INC"
         assert body["mc_number"] == "123456" and body["dot_number"] == "7654321"
+        approve(db, "carrier-reg@example.com")
         h = login(client, "carrier-reg@example.com", "secret123")
         me = client.get("/api/auth/me", headers=h).json()
         assert me["carrier_name"] == "VKL TRUCKING INC"

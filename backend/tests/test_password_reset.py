@@ -6,7 +6,7 @@ import jwt
 
 from app.api import auth as auth_module
 from app.config import get_settings
-from tests.test_api import client, login, make_user  # noqa: F401
+from tests.test_api import approve, client, login, make_user  # noqa: F401
 
 
 class _Outbox:
@@ -124,6 +124,7 @@ class TestPasswordReset:
             "email": "unverified@example.com", "password": "secret123",
             "full_name": "Un Verified", "role": "fleet_manager"})
         assert r.status_code == 201 and r.json()["email_verified_at"] is None
+        approve(db, "unverified@example.com")  # registration lands pending
         forgot(client, "unverified@example.com")
         assert reset(client, box.token).status_code == 200
         login(client, "unverified@example.com", "brand-new-pass")

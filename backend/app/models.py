@@ -60,6 +60,13 @@ class UserRole(str, enum.Enum):
     PROVIDER = "provider"
     FLEET_MANAGER = "fleet_manager"
     ADMIN = "admin"
+    SUPERADMIN = "superadmin"  # grants access to other users; superset of admin
+
+
+class UserApprovalStatus(str, enum.Enum):
+    PENDING = "pending"    # registered, waiting for a superadmin to grant access
+    APPROVED = "approved"  # may log in (if active + email-verified)
+    REJECTED = "rejected"  # denied; kept on file, cannot log in
 
 
 class User(Base):
@@ -77,6 +84,14 @@ class User(Base):
     dot_number: Mapped[str | None] = mapped_column(String(32))
     role: Mapped[UserRole] = mapped_column(str_enum(UserRole), default=UserRole.DRIVER)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Access gate: new sign-ups are PENDING and can't log in until a superadmin
+    # approves. Defaults to APPROVED so every other code path (seeds, CLI,
+    # internally-created users) keeps access; only /auth/register sets PENDING.
+    approval_status: Mapped[UserApprovalStatus] = mapped_column(
+        str_enum(UserApprovalStatus), default=UserApprovalStatus.APPROVED,
+        server_default=UserApprovalStatus.APPROVED.value, index=True)
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    approved_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
     # Email verification: set immediately when email sending isn't configured,
     # otherwise set once the 6-digit code is confirmed. Login requires it
     # whenever email sending is on.

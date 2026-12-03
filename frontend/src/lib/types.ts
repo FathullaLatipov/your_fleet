@@ -1,4 +1,6 @@
-export type Role = "driver" | "provider" | "fleet_manager" | "admin";
+export type Role = "driver" | "provider" | "fleet_manager" | "admin" | "superadmin";
+
+export type ApprovalStatus = "pending" | "approved" | "rejected";
 
 export interface User {
   id: string;
@@ -9,6 +11,22 @@ export interface User {
   mc_number: string | null;
   dot_number: string | null;
   role: Role;
+  approval_status?: ApprovalStatus;
+}
+
+/* A user row in the superadmin access panel. */
+export interface AdminUser {
+  id: string;
+  email: string;
+  full_name: string;
+  phone: string | null;
+  carrier_name: string | null;
+  role: Role;
+  approval_status: ApprovalStatus;
+  is_active: boolean;
+  email_verified: boolean;
+  created_at: string;
+  approved_at: string | null;
 }
 
 /* "VKL TRUCKING INC · MC 123456 · DOT 7654321" — or null when nothing is set. */

@@ -44,12 +44,23 @@ export default function AdminPage() {
     api<{ model: string; percent: number }>("/api/admin/settings/commission").then(setCommission).catch(() => {});
   }, []);
 
+  const isAdmin = user?.role === "admin" || user?.role === "superadmin";
+  const isSuperadmin = user?.role === "superadmin";
+  const [pendingUsers, setPendingUsers] = useState(0);
+
   useEffect(() => {
-    if (user?.role === "admin") load();
-  }, [user, load]);
+    if (isAdmin) load();
+  }, [isAdmin, load]);
+
+  useEffect(() => {
+    if (isSuperadmin) {
+      api<{ pending: number }>("/api/admin/users/pending-count")
+        .then((r) => setPendingUsers(r.pending)).catch(() => {});
+    }
+  }, [isSuperadmin]);
 
   if (loading) return <p className="mx-auto max-w-6xl px-4 py-10 text-steel">Loading…</p>;
-  if (!user || user.role !== "admin") {
+  if (!isAdmin) {
     return <p className="mx-auto max-w-6xl px-4 py-16 text-steel">Admin access required.</p>;
   }
 
@@ -80,7 +91,20 @@ export default function AdminPage() {
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8">
-      <h1 className="text-2xl font-bold">Platform admin</h1>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-bold">Platform admin</h1>
+        {isSuperadmin && (
+          <Link href="/admin/users"
+                className="btn !py-1.5 inline-flex items-center gap-2">
+            User access
+            {pendingUsers > 0 && (
+              <span className="rounded-full bg-white/25 px-2 text-xs font-bold">
+                {pendingUsers}
+              </span>
+            )}
+          </Link>
+        )}
+      </div>
       {error && <p className="mt-2 text-sm font-medium text-danger">{error}</p>}
 
       {stats && (

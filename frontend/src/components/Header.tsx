@@ -10,6 +10,7 @@ const DASHBOARDS: Record<string, string> = {
   fleet_manager: "/dashboard",
   provider: "/provider",
   admin: "/admin",
+  superadmin: "/admin",
 };
 
 /* Hex-nut mark in safety orange — the one brand glyph. */
@@ -78,7 +79,9 @@ export function Header() {
                 href={DASHBOARDS[user.role] ?? "/dashboard"}
                 active={pathname.startsWith(DASHBOARDS[user.role] ?? "/dashboard")}
               >
-                {user.role === "provider" ? "My shop" : user.role === "admin" ? "Admin" : "My repairs"}
+                {user.role === "provider" ? "My shop"
+                  : user.role === "admin" || user.role === "superadmin" ? "Admin"
+                  : "My repairs"}
               </NavLink>
               <span className="hidden text-sm text-white/45 md:inline">{user.full_name}</span>
               <button

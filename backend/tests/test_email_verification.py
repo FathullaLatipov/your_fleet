@@ -2,7 +2,7 @@
 import re
 
 from app.api import auth as auth_module
-from tests.test_api import client, login, make_user  # noqa: F401
+from tests.test_api import approve, client, login, make_user  # noqa: F401
 
 REG = {"email": "verify-me@example.com", "password": "secret123",
        "full_name": "Verify Me", "role": "fleet_manager"}
@@ -32,7 +32,8 @@ class TestEmailVerification:
         r = client.post("/api/auth/register", json={**REG, "email": "nv@example.com"})
         assert r.status_code == 201
         assert r.json()["email_verified_at"] is not None
-        # Login works right away
+        # Login works once approved (registration lands pending)
+        approve(db, "nv@example.com")
         assert client.post("/api/auth/login", json={
             "email": "nv@example.com", "password": "secret123"}).status_code == 200
 
@@ -42,6 +43,7 @@ class TestEmailVerification:
         assert r.status_code == 201
         assert r.json()["email_verified_at"] is None
         assert box.sent == 1 and box.last_code is not None
+        approve(db, REG["email"])  # otherwise verify-email/login would 403 on approval
 
         # Login is blocked until the code is confirmed
         r = client.post("/api/auth/login", json={"email": REG["email"],
@@ -80,6 +82,7 @@ class TestEmailVerification:
         box = enable_email(monkeypatch)
         r = client.post("/api/auth/register", json={**REG, "email": "first@example.com"})
         assert r.status_code == 201
+        approve(db, "first@example.com")
         r = client.post("/api/auth/verify-email",
                         json={"email": "first@example.com", "code": box.last_code})
         assert r.status_code == 200, r.text

@@ -26,6 +26,7 @@ from app.models import (
     OfferType,
     PartnerStatus,
     ReviewStatus,
+    UserApprovalStatus,
     UserRole,
     VehicleStatus,
 )
@@ -50,7 +51,7 @@ class RegisterIn(BaseModel):
     @field_validator("role")
     @classmethod
     def no_self_service_admin(cls, v: UserRole) -> UserRole:
-        if v == UserRole.ADMIN:
+        if v in (UserRole.ADMIN, UserRole.SUPERADMIN):
             raise ValueError("Cannot self-register as admin")
         return v
 
@@ -93,7 +94,42 @@ class UserOut(ORMModel):
     dot_number: str | None
     email_verified_at: datetime | None
     role: UserRole
+    approval_status: UserApprovalStatus
     created_at: datetime
+
+
+# --------------------------------------------------- superadmin user mgmt
+
+class UserAdminOut(ORMModel):
+    id: uuid.UUID
+    email: EmailStr
+    full_name: str
+    phone: str | None
+    carrier_name: str | None
+    role: UserRole
+    approval_status: UserApprovalStatus
+    is_active: bool
+    email_verified: bool
+    created_at: datetime
+    approved_at: datetime | None
+
+    @staticmethod
+    def from_user(u) -> "UserAdminOut":
+        return UserAdminOut(
+            id=u.id, email=u.email, full_name=u.full_name, phone=u.phone,
+            carrier_name=u.carrier_name, role=u.role,
+            approval_status=u.approval_status, is_active=u.is_active,
+            email_verified=u.email_verified_at is not None,
+            created_at=u.created_at, approved_at=u.approved_at,
+        )
+
+
+class SetActiveIn(BaseModel):
+    active: bool
+
+
+class SetRoleIn(BaseModel):
+    role: UserRole
 
 
 # ------------------------------------------------------------------ businesses
