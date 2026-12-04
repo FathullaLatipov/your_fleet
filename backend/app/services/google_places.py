@@ -28,6 +28,77 @@ from app.importer.normalize import haversine_m, normalize_name
 from app.models import Business, BusinessCategory, utcnow
 
 SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
+GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
+
+# Cache geocoded addresses in-process: a search hits /search and /search/map,
+# so the same address would otherwise be geocoded twice per query. Results are
+# stable, so a bounded TTL cache is plenty.
+_GEOCODE_TTL_S = 3600.0
+_GEOCODE_MAX = 512
+_geocode_cache: dict[str, tuple[tuple[float, float] | None, float]] = {}
+
+
+def _geocode_via_geocoding_api(query: str, key: str, timeout: float) -> tuple[float, float] | None:
+    """Google Geocoding API — precise, but a separate product that must be
+    enabled on the key. Returns None on any non-OK response."""
+    resp = httpx.get(GEOCODE_URL, timeout=timeout, params={
+        "address": query, "key": key, "region": "us", "components": "country:US",
+    })
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") == "OK":
+        loc = data["results"][0]["geometry"]["location"]
+        return (float(loc["lat"]), float(loc["lng"]))
+    return None
+
+
+def _geocode_via_places(query: str, key: str, timeout: float) -> tuple[float, float] | None:
+    """Fallback via Places Text Search (same API used for enrichment, so it's
+    already enabled). Good enough to center the map and search a radius."""
+    resp = httpx.post(SEARCH_URL, timeout=timeout, headers={
+        "X-Goog-Api-Key": key,
+        "X-Goog-FieldMask": "places.location",
+        "Content-Type": "application/json",
+    }, json={"textQuery": query, "pageSize": 1, "languageCode": "en",
+             "regionCode": "US"})
+    resp.raise_for_status()
+    places = resp.json().get("places", [])
+    if places:
+        loc = places[0].get("location") or {}
+        if "latitude" in loc and "longitude" in loc:
+            return (float(loc["latitude"]), float(loc["longitude"]))
+    return None
+
+
+def geocode_address(query: str, *, timeout: float = 6.0) -> tuple[float, float] | None:
+    """Resolve a free-text US address/place to (lat, lng) via Google.
+
+    Tries the Geocoding API (precise), then falls back to Places Text Search
+    (always enabled on our key). Returns None when no key is configured, both
+    requests fail, or Google finds nothing — callers treat None as "couldn't
+    locate" and fall back to a plain name search.
+    """
+    key = get_settings().google_places_api_key
+    if not key:
+        return None
+    norm = " ".join(query.lower().split())
+    if not norm:
+        return None
+    hit = _geocode_cache.get(norm)
+    if hit is not None and hit[1] > time.monotonic():
+        return hit[0]
+    result: tuple[float, float] | None = None
+    for attempt in (_geocode_via_geocoding_api, _geocode_via_places):
+        try:
+            result = attempt(query, key, timeout)
+        except Exception:  # noqa: BLE001 - best-effort; try the next source
+            result = None
+        if result is not None:
+            break
+    if len(_geocode_cache) >= _GEOCODE_MAX:
+        _geocode_cache.clear()
+    _geocode_cache[norm] = (result, time.monotonic() + _GEOCODE_TTL_S)
+    return result
 FIELD_MASK = (
     "places.id,places.rating,places.userRatingCount,"
     "places.googleMapsUri,places.displayName,places.location,"

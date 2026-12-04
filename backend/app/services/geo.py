@@ -296,13 +296,23 @@ CATEGORY_KEYWORDS = {
 }
 
 
+def _looks_like_address(q: str) -> bool:
+    """A street address or an out-of-dataset place, not a shop-name search.
+
+    True when the text carries a street/ZIP number or a comma (as in
+    "Carlin, NV") — the cases worth sending to a real geocoder. A bare shop
+    name ("Santos Tires") has neither and stays a free-text match.
+    """
+    return "," in q or any(ch.isdigit() for ch in q)
+
+
 def resolve_query(db: Session, raw: str) -> dict:
     """One search box, interpreted in order of specificity:
 
     ZIP / city -> a point to search around; a state code or name -> statewide;
-    a category keyword -> that category; anything else -> free-text match on
-    shop name, Google type or service. Returns {"mode": ...} with the fields
-    the mode needs.
+    a category keyword -> that category; an address we don't cover -> geocoded
+    to a point via Google; anything else -> free-text match on shop name,
+    Google type or service. Returns {"mode": ...} with the fields the mode needs.
     """
     q = " ".join(raw.split())
     if not q:
@@ -317,4 +327,13 @@ def resolve_query(db: Session, raw: str) -> dict:
         return {"mode": "point", "lat": point[0], "lng": point[1]}
     if low in CATEGORY_KEYWORDS:
         return {"mode": "category", "category": CATEGORY_KEYWORDS[low]}
+    # Full street address or a place not in our dataset: geocode it with Google
+    # so the map centers there and nearby shops show up. Best-effort — if the
+    # key is missing or Google finds nothing, fall through to free-text.
+    if _looks_like_address(q):
+        from app.services import google_places
+
+        geo_point = google_places.geocode_address(q)
+        if geo_point is not None:
+            return {"mode": "point", "lat": geo_point[0], "lng": geo_point[1]}
     return {"mode": "text", "q": q}

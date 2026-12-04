@@ -34,16 +34,25 @@ function ClusterLayer({
   onSelect,
   onAssign,
   profileQuery,
+  center,
 }: {
   items: MapPoint[];
   activeId: string | null;
   onSelect: (id: string) => void;
   onAssign?: (id: string, name: string) => void;
   profileQuery?: string;
+  center?: { lat: number; lng: number } | null;
 }) {
   const map = useMap();
   const groupRef = useRef<L.MarkerClusterGroup | null>(null);
   const fitted = useRef("");
+
+  // Recenter on the searched/geocoded point when there are no shops to fit to —
+  // so a located-but-empty area still shows the right place, not the whole US.
+  useEffect(() => {
+    if (!center || items.length) return;
+    map.setView([center.lat, center.lng], 10);
+  }, [center, items.length, map]);
 
   useEffect(() => {
     const group = L.markerClusterGroup({
@@ -105,12 +114,14 @@ export default function MapView({
   onSelect,
   onAssign,
   profileQuery,
+  center,
 }: {
   items: MapPoint[];
   activeId: string | null;
   onSelect: (id: string) => void;
   onAssign?: (id: string, name: string) => void;
   profileQuery?: string;
+  center?: { lat: number; lng: number } | null;
 }) {
   return (
     <MapContainer center={[39.5, -96.5]} zoom={4} className="h-full w-full" scrollWheelZoom>
@@ -119,7 +130,7 @@ export default function MapView({
         url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
       <ClusterLayer items={items} activeId={activeId} onSelect={onSelect}
-                    onAssign={onAssign} profileQuery={profileQuery} />
+                    onAssign={onAssign} profileQuery={profileQuery} center={center} />
     </MapContainer>
   );
 }

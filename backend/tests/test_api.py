@@ -400,6 +400,34 @@ class TestUniversalSearch:
         r = client.get("/api/search", params={"location": "Trailer repair shop"}).json()
         assert any(i["name"] == "Typed Shop" for i in r["items"])
 
+    def test_street_address_geocoded_via_google(self, client, db, monkeypatch):
+        # A full street address isn't in our city/ZIP dataset, so it falls back
+        # to Google geocoding and then searches around the returned point.
+        make_business(db, "Carlin Diesel", lat=40.70, lng=-116.10,
+                      city="Carlin", state="NV")
+        from app.services import google_places
+        monkeypatch.setattr(google_places, "geocode_address",
+                            lambda q, **k: (40.71, -116.11))
+        r = client.get("/api/search",
+                       params={"location": "2001 NV-766, Carlin, NV 89822"}).json()
+        assert r["resolved_query"]["mode"] == "area"
+        assert r["resolved_location"] is not None
+        assert any(i["name"] == "Carlin Diesel" for i in r["items"])
+
+    def test_shop_name_is_not_geocoded(self, client, db, monkeypatch):
+        # A bare shop name must stay a free-text search, never a geocode call.
+        from app.services import google_places
+
+        def boom(*a, **k):
+            raise AssertionError("a shop-name query should not be geocoded")
+
+        monkeypatch.setattr(google_places, "geocode_address", boom)
+        make_business(db, "Santos Tires Unique", city="Orlando", state="FL")
+        r = client.get("/api/search",
+                       params={"location": "Santos Tires Unique"}).json()
+        assert r["resolved_query"]["mode"] == "text"
+        assert r["items"][0]["name"] == "Santos Tires Unique"
+
 
 class TestCarrierIdentity:
     def test_register_with_carrier_and_update(self, client, db):

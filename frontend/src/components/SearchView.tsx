@@ -184,6 +184,9 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
   }
 
   const hasPoint = Boolean((lat && lng) || data?.resolved_location);
+  // Where the map should recenter: the geocoded/resolved point, else "Near me".
+  const center = data?.resolved_location
+    ?? (lat && lng ? { lat: Number(lat), lng: Number(lng) } : null);
   const items = data?.items ?? [];
   const totalPages = data ? Math.max(1, Math.ceil(data.total / PAGE_SIZE)) : 1;
 
@@ -426,7 +429,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         <div className={`relative min-h-0 flex-1 ${showMap ? "" : "hidden lg:block"}`}>
           <MapView items={mapItems.length ? mapItems : items} activeId={activeId} onSelect={setActiveId}
                    onAssign={assignWo ? (id) => void assignShop(id) : undefined}
-                   profileQuery={assignQuery || undefined} />
+                   profileQuery={assignQuery || undefined} center={center} />
           <div className="absolute bottom-3 left-3 z-[500] rounded-md border border-line bg-panel/95 px-3 py-2 text-xs text-steel shadow">
             <span className="mr-3 inline-flex items-center gap-1.5">
               <span className="inline-block h-2.5 w-2.5 rounded-full bg-charcoal" /> Directory
