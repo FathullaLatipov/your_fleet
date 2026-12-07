@@ -81,6 +81,94 @@ def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg")
     return _normalize(out)
 
 
+_TRIAGE_PROMPT = (
+    "You are a fleet maintenance dispatcher triaging a commercial-truck repair "
+    "request written by a driver or fleet manager. Read the free-text description "
+    "and return a concise structured triage that a human dispatcher (and later an "
+    "AI phone agent calling repair shops) can act on. Be practical and conservative: "
+    "do not invent details the text does not support; leave a field null/empty when "
+    "unknown.\n"
+    "Description:\n\"\"\"\n{description}\n\"\"\"\n"
+    "Respond ONLY as JSON with keys: "
+    '"summary" (one plain-English sentence restating the problem), '
+    '"system" (the main affected system, e.g. "Transmission", "Brakes", '
+    '"Electrical", "Tires", "Engine", "Cooling", or null), '
+    '"component" (the specific part if identifiable, else null), '
+    '"likely_cause" (a short phrase, or null), '
+    '"urgency" ("low" | "medium" | "high"), '
+    '"recommended_service_type" (one of "repair", "pm", "inspection", "roadside", '
+    '"towing", "parking", "truck_wash", "order_parts", or null; "pm" means '
+    "scheduled/preventive maintenance), "
+    '"questions_for_shop" (array of 2-4 short questions a dispatcher should ask the '
+    "shop to get an accurate quote)."
+)
+
+_SERVICE_TYPES = {"repair", "pm", "inspection", "roadside", "towing",
+                  "parking", "truck_wash", "order_parts"}
+_URGENCY = {"low", "medium", "high"}
+
+
+def analyze_description(description: str) -> dict | None:
+    """Gemini's structured triage of a repair-request description. Returns a dict
+    with keys summary/system/component/likely_cause/urgency/
+    recommended_service_type/questions_for_shop, or None if Gemini isn't
+    configured or the call fails. Never raises."""
+    s = get_settings()
+    text_in = (description or "").strip()
+    if not s.gemini_api_key or len(text_in) < 3:
+        return None
+    body = {
+        "contents": [{"parts": [{"text": _TRIAGE_PROMPT.format(description=text_in[:4000])}]}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    try:
+        r = httpx.post(
+            f"{BASE}/models/{s.gemini_model}:generateContent",
+            params={"key": s.gemini_api_key}, json=body, timeout=30,
+        )
+        if r.status_code != 200:
+            log.warning("gemini triage %s: %s", r.status_code, r.text[:300])
+            return None
+        parts = r.json()["candidates"][0]["content"]["parts"]
+        text = next(p["text"] for p in parts if p.get("text") and not p.get("thought"))
+        out = json.loads(text)
+        if not isinstance(out, dict):
+            raise ValueError("not a JSON object")
+    except httpx.HTTPError as e:
+        log.warning("gemini triage request failed: %s", type(e).__name__)
+        return None
+    except (KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
+        log.warning("gemini triage gave an unusable answer: %r", e)
+        return None
+    return normalize_triage(out)
+
+
+def normalize_triage(out: dict) -> dict:
+    """Coerce a triage object into our stable, bounded shape. Used both on the
+    Gemini response and when storing a client-submitted analysis."""
+    def _str(v: object, n: int) -> str | None:
+        v = str(v).strip() if v not in (None, "") else ""
+        return v[:n] or None
+
+    urgency = out.get("urgency")
+    urgency = urgency if urgency in _URGENCY else "medium"
+    svc = out.get("recommended_service_type")
+    svc = svc if svc in _SERVICE_TYPES else None
+    questions = out.get("questions_for_shop")
+    if not isinstance(questions, list):
+        questions = []
+    questions = [str(q).strip()[:200] for q in questions if str(q).strip()][:4]
+    return {
+        "summary": _str(out.get("summary"), 400),
+        "system": _str(out.get("system"), 60),
+        "component": _str(out.get("component"), 80),
+        "likely_cause": _str(out.get("likely_cause"), 200),
+        "urgency": urgency,
+        "recommended_service_type": svc,
+        "questions_for_shop": questions,
+    }
+
+
 def _normalize(out: dict) -> dict:
     """Coerce one Gemini finding into our stable shape."""
     defect = bool(out.get("defect"))

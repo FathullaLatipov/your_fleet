@@ -225,3 +225,71 @@ class TestWorkOrderFlow:
         assert client.get(BASE, headers=hp).status_code == 403
         _, h2 = fleet_user(client, db, "wo-other@example.com")
         assert client.get(f"{BASE}/{wo['id']}", headers=h2).status_code == 404
+
+
+class TestWorkOrderLocationAndAI:
+    def test_location_is_geocoded_on_create(self, client, db):
+        # A known city resolves to a point via the shop-search resolver; an
+        # out-of-dataset string is still kept as text with no coordinates.
+        from app.models import Business
+
+        db.add(Business(name="Reno Diesel", normalized_name="reno diesel",
+                        city="Reno", state="NV", lat=39.53, lng=-119.81,
+                        is_published=True))
+        db.commit()
+        _, h = fleet_user(client, db, "wo-loc@example.com")
+        v = add_vehicle(client, h, unit="LOC1")
+        r = client.post(BASE, headers=h, json={
+            "vehicle_id": v["id"], "description": "Coolant leak at the water pump",
+            "location": "Reno, NV",
+        })
+        assert r.status_code == 201
+        wo = r.json()
+        assert wo["location_text"] == "Reno, NV"
+        assert wo["location_lat"] is not None and wo["location_lng"] is not None
+
+    def test_ai_analysis_is_stored_normalized(self, client, db):
+        _, h = fleet_user(client, db, "wo-ai@example.com")
+        v = add_vehicle(client, h, unit="AI1")
+        r = client.post(BASE, headers=h, json={
+            "vehicle_id": v["id"], "description": "Transmission not going into gear",
+            "ai_analysis": {
+                "summary": "Transmission won't shift",
+                "system": "Transmission", "urgency": "high",
+                "recommended_service_type": "repair",
+                "questions_for_shop": ["Fluid level?", "Any codes?", "x", "y", "z extra"],
+                "junk_key": "dropped",
+            },
+        })
+        assert r.status_code == 201
+        ai = r.json()["ai_analysis"]
+        assert ai["system"] == "Transmission" and ai["urgency"] == "high"
+        assert "junk_key" not in ai
+        assert len(ai["questions_for_shop"]) == 4  # capped
+
+    def test_ai_triage_endpoint(self, client, db, monkeypatch):
+        from app.services import gemini
+
+        monkeypatch.setattr(gemini, "is_configured", lambda: True)
+        monkeypatch.setattr(gemini, "analyze_description", lambda d: {
+            "summary": "Brake issue", "system": "Brakes", "component": None,
+            "likely_cause": None, "urgency": "high",
+            "recommended_service_type": "repair", "questions_for_shop": ["Which axle?"],
+        })
+        _, h = fleet_user(client, db, "wo-triage@example.com")
+        r = client.post(f"{BASE}/ai-triage", headers=h,
+                        json={"description": "brakes grinding hard"})
+        assert r.status_code == 200
+        body = r.json()
+        assert body["configured"] is True
+        assert body["analysis"]["system"] == "Brakes"
+
+    def test_ai_triage_reports_unconfigured(self, client, db, monkeypatch):
+        from app.services import gemini
+
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        _, h = fleet_user(client, db, "wo-triage2@example.com")
+        r = client.post(f"{BASE}/ai-triage", headers=h,
+                        json={"description": "brakes grinding hard"})
+        assert r.status_code == 200
+        assert r.json() == {"configured": False, "analysis": None}

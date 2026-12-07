@@ -4,10 +4,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 
+import { AiTriagePanel } from "@/components/AiTriagePanel";
 import { AppShell } from "@/components/AppShell";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { WO_PRIORITY_LABELS, WO_SERVICE_LABELS, WorkOrder } from "@/lib/workOrders";
+import { WO_PRIORITY_LABELS, WO_SERVICE_LABELS, WoAiAnalysis, WorkOrder } from "@/lib/workOrders";
 
 const API_URL =
   process.env.NEXT_PUBLIC_API_URL ??
@@ -32,9 +33,41 @@ function NewRequestInner() {
   const [serviceType, setServiceType] = useState("repair");
   const [priority, setPriority] = useState("normal");
   const [description, setDescription] = useState("");
+  const [location, setLocation] = useState("");
+  const [analysis, setAnalysis] = useState<WoAiAnalysis | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+  const [aiNote, setAiNote] = useState<string | null>(null);
   const [photos, setPhotos] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  async function analyze() {
+    if (description.trim().length < 3) {
+      setAiNote("Write a short description first.");
+      return;
+    }
+    setAnalyzing(true);
+    setAiNote(null);
+    try {
+      const res = await api<{ configured: boolean; analysis: WoAiAnalysis | null }>(
+        "/api/fleet/work-orders/ai-triage",
+        { method: "POST", body: { description: description.trim() } },
+      );
+      if (!res.configured) {
+        setAnalysis(null);
+        setAiNote("AI analysis isn't configured on the server.");
+      } else if (!res.analysis) {
+        setAnalysis(null);
+        setAiNote("Couldn't read this description — try adding a bit more detail.");
+      } else {
+        setAnalysis(res.analysis);
+      }
+    } catch (e) {
+      setAiNote(e instanceof Error ? e.message : "Analysis failed");
+    } finally {
+      setAnalyzing(false);
+    }
+  }
 
   useEffect(() => {
     if (!user) return;
@@ -97,6 +130,8 @@ function NewRequestInner() {
           service_type: serviceType,
           priority,
           description: description.trim(),
+          location: location.trim() || null,
+          ai_analysis: analysis,
         },
       });
       // Photos are optional; upload failures shouldn't lose the created order.
@@ -172,6 +207,18 @@ function NewRequestInner() {
         )}
 
         <div className="mt-4">
+          <label className="text-xs font-medium text-steel" htmlFor="wo-loc">
+            Truck location <span className="text-faint">(where it is now — address, city, ZIP or GPS)</span>
+          </label>
+          <input id="wo-loc" className="field mt-1 !py-2 text-sm"
+                 placeholder="e.g. 1575 E Newlands Dr, Fernley, NV"
+                 value={location} onChange={(e) => setLocation(e.target.value)} />
+          <p className="mt-1 text-xs text-faint">
+            Used to find and route to the nearest shops when you pick one.
+          </p>
+        </div>
+
+        <div className="mt-4">
           <span className="text-xs font-medium text-steel">Priority</span>
           <div className="mt-1.5 flex gap-1.5">
             {Object.entries(WO_PRIORITY_LABELS).map(([k, v]) => (
@@ -191,7 +238,25 @@ function NewRequestInner() {
           <label className="text-xs font-medium text-steel" htmlFor="wo-desc">Description</label>
           <textarea id="wo-desc" rows={4} className="field mt-1 text-sm"
                     placeholder="What's wrong / what needs to be done"
-                    value={description} onChange={(e) => setDescription(e.target.value)} />
+                    value={description}
+                    onChange={(e) => {
+                      setDescription(e.target.value);
+                      if (analysis) setAnalysis(null); // a stale read shouldn't be saved
+                    }} />
+          <div className="mt-2 flex flex-wrap items-center gap-2">
+            <button type="button" className="btn-quiet !px-3 !py-1.5 !text-sm"
+                    disabled={analyzing || description.trim().length < 3}
+                    onClick={() => void analyze()}>
+              {analyzing ? "Analyzing…" : "✨ Analyze with AI"}
+            </button>
+            {aiNote && <span className="text-xs text-steel">{aiNote}</span>}
+          </div>
+          {analysis && (
+            <div className="mt-3">
+              <AiTriagePanel a={analysis} serviceType={serviceType}
+                             onApplyService={(t) => setServiceType(t)} />
+            </div>
+          )}
         </div>
 
         <div className="mt-4">

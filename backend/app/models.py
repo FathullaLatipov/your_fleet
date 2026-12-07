@@ -820,6 +820,15 @@ class WorkOrder(Base):
         str_enum(WorkOrderStatus), default=WorkOrderStatus.OPEN, index=True
     )
     description: Mapped[str] = mapped_column(Text)
+    # Where the truck is (free text as entered) plus a geocoded point when we
+    # could resolve it, so the shop search can center on the truck.
+    location_text: Mapped[str | None] = mapped_column(String(255))
+    location_lat: Mapped[float | None] = mapped_column(Float)
+    location_lng: Mapped[float | None] = mapped_column(Float)
+    # Gemini's structured read of the description (system, likely cause, urgency,
+    # recommended service, questions for the shop). Advisory; feeds the future
+    # AI call agent. None until the user runs "Analyze".
+    ai_analysis: Mapped[dict | None] = mapped_column()
     # Assigned shop: a directory listing and/or a free-text name.
     business_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("businesses.id"))
     shop_name: Mapped[str | None] = mapped_column(String(255))

@@ -150,6 +150,10 @@ def _wo_out(db: Session, wo: WorkOrder, detail: bool = False) -> dict:
         "priority": wo.priority.value,
         "call_type": wo.call_type,
         "description": wo.description,
+        "location_text": wo.location_text,
+        "location_lat": wo.location_lat,
+        "location_lng": wo.location_lng,
+        "ai_analysis": wo.ai_analysis,
         "vehicle_id": str(wo.vehicle_id) if wo.vehicle_id else None,
         "trailer_id": str(wo.trailer_id) if wo.trailer_id else None,
         "driver_id": str(wo.driver_id) if wo.driver_id else None,
@@ -208,6 +212,24 @@ class WorkOrderIn(BaseModel):
     service_type: WorkOrderServiceType = WorkOrderServiceType.REPAIR
     priority: WorkOrderPriority = WorkOrderPriority.NORMAL
     description: str = Field(min_length=3, max_length=4000)
+    location: str | None = Field(default=None, max_length=255)
+    # Gemini triage from the "Analyze" button, saved as-is (normalized server-side).
+    ai_analysis: dict | None = None
+
+
+class TriageIn(BaseModel):
+    description: str = Field(min_length=3, max_length=4000)
+
+
+@router.post("/ai-triage")
+def ai_triage(body: TriageIn, user: User = Depends(fleet_user)):
+    """Gemini's structured read of a repair description, for the form's "Analyze"
+    button. Returns {"configured": bool, "analysis": {...}|None}."""
+    from app.services import gemini
+
+    if not gemini.is_configured():
+        return {"configured": False, "analysis": None}
+    return {"configured": True, "analysis": gemini.analyze_description(body.description)}
 
 
 @router.post("", status_code=201)
@@ -245,6 +267,25 @@ def create_work_order(body: WorkOrderIn, user: User = Depends(fleet_user),
                                          Trailer.assigned_vehicle_id == body.vehicle_id)
             ).scalars().first()
 
+    # Where the truck is: keep the text as entered, and geocode it to a point
+    # (same resolver as the shop search) so picking a shop can center on it.
+    location_text = (body.location or "").strip() or None
+    location_lat = location_lng = None
+    if location_text:
+        from app.services.geo import resolve_query
+
+        res = resolve_query(db, location_text)
+        if res.get("mode") == "point":
+            location_lat, location_lng = res["lat"], res["lng"]
+
+    # The AI read is advisory and owner-supplied (from the Analyze button); store
+    # it in our bounded, normalized shape rather than trusting the raw payload.
+    ai_analysis = None
+    if body.ai_analysis:
+        from app.services.gemini import normalize_triage
+
+        ai_analysis = normalize_triage(body.ai_analysis)
+
     next_no = (db.execute(
         select(func.max(WorkOrder.wo_number)).where(WorkOrder.owner_user_id == user.id)
     ).scalar() or 0) + 1
@@ -253,6 +294,8 @@ def create_work_order(body: WorkOrderIn, user: User = Depends(fleet_user),
         vehicle_id=body.vehicle_id, trailer_id=trailer_id,
         driver_id=driver_id, service_type=body.service_type,
         priority=body.priority, description=body.description.strip(),
+        location_text=location_text, location_lat=location_lat, location_lng=location_lng,
+        ai_analysis=ai_analysis,
     )
     db.add(wo)
     db.flush()

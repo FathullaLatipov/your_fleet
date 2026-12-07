@@ -28,6 +28,16 @@ export interface WoAttachment {
   created_at: string;
 }
 
+export interface WoAiAnalysis {
+  summary: string | null;
+  system: string | null;
+  component: string | null;
+  likely_cause: string | null;
+  urgency: "low" | "medium" | "high";
+  recommended_service_type: string | null;
+  questions_for_shop: string[];
+}
+
 export interface WorkOrder {
   id: string;
   wo_number: number;
@@ -36,6 +46,10 @@ export interface WorkOrder {
   priority: string;
   call_type: string | null;
   description: string;
+  location_text: string | null;
+  location_lat: number | null;
+  location_lng: number | null;
+  ai_analysis: WoAiAnalysis | null;
   vehicle_id: string | null;
   trailer_id: string | null;
   driver_id: string | null;

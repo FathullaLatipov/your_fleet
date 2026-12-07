@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams } from "next/navigation";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 
+import { AiTriagePanel } from "@/components/AiTriagePanel";
 import { AppShell } from "@/components/AppShell";
 import { CallButton } from "@/components/CallButton";
 import { Loader } from "@/components/Loader";
@@ -720,6 +721,26 @@ function WorkOrderInner() {
         </div>
         <Stepper status={wo.status} />
         <p className="mt-4 whitespace-pre-wrap text-sm">{wo.description}</p>
+        {wo.location_text && (
+          <p className="mt-2 text-sm text-steel">
+            <span className="text-faint">📍 Truck location:</span>{" "}
+            <span className="font-medium text-ink">{wo.location_text}</span>
+            {wo.location_lat != null && wo.location_lng != null && (
+              <a
+                href={`https://www.google.com/maps/search/?api=1&query=${wo.location_lat},${wo.location_lng}`}
+                target="_blank" rel="noopener noreferrer"
+                className="ml-2 text-xs font-semibold text-pine hover:underline"
+              >
+                Open in Maps
+              </a>
+            )}
+          </p>
+        )}
+        {wo.ai_analysis && (
+          <div className="mt-3">
+            <AiTriagePanel a={wo.ai_analysis} />
+          </div>
+        )}
         {wo.shop_name && wo.status !== "open" && (
           <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-sm text-steel">
             <span>Shop: <span className="font-semibold text-ink">{wo.shop_name}</span></span>
