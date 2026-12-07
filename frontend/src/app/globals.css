@@ -182,7 +182,7 @@ h1, h2, h3, .display {
     @apply inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-semibold text-steel transition-[background-color,color,box-shadow] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-pine/30;
   }
   .segmented > button[data-on="true"] {
-    @apply bg-panel text-pine shadow-[0_1px_2px_rgb(22_24_27/0.1)];
+    @apply bg-pine text-white shadow-[0_1px_3px_rgb(15_58_36/0.35)];
   }
 
   /* Result card */

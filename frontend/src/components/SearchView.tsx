@@ -290,27 +290,26 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         <div className="mt-3 flex flex-wrap items-center gap-2.5 border-t border-line/70 pt-3">
           <span className="text-xs font-semibold uppercase tracking-wide text-faint">Browse</span>
           <div className="segmented" role="group" aria-label="Business type">
+            <button
+              type="button"
+              data-on={!bizType}
+              aria-pressed={!bizType}
+              onClick={() => setParam({ biz_type: null })}
+            >
+              All
+            </button>
             {BIZ_TYPES.map(([key, label]) => (
               <button
                 key={key}
                 type="button"
                 data-on={bizType === key}
                 aria-pressed={bizType === key}
-                onClick={() => setParam({ biz_type: bizType === key ? null : key })}
+                onClick={() => setParam({ biz_type: key })}
               >
                 {label}
               </button>
             ))}
           </div>
-          {bizType && (
-            <button
-              type="button"
-              className="text-xs font-semibold text-steel underline-offset-2 hover:text-ink hover:underline"
-              onClick={() => setParam({ biz_type: null })}
-            >
-              Clear
-            </button>
-          )}
         </div>
       </div>
 
@@ -332,7 +331,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
       <div className="flex min-h-0 flex-1">
         {/* Results list */}
         <div
-          className={`min-h-0 flex-1 overflow-y-auto bg-mist lg:max-w-[580px] lg:border-r lg:border-line ${showMap ? "hidden lg:block" : ""}`}
+          className={`min-h-0 flex-1 overflow-y-auto bg-mist lg:w-[420px] lg:max-w-[420px] lg:flex-none lg:border-r lg:border-line ${showMap ? "hidden lg:block" : ""}`}
         >
           {loading ? (
             <Loader label="Searching" className="min-h-[30vh]" />
@@ -343,11 +342,23 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             </div>
           ) : items.length === 0 ? (
             <div className="p-6">
-              <p className="display text-lg font-semibold">No shops found here.</p>
-              <p className="mt-1 text-sm text-steel">
-                Try a wider radius, a nearby city, or clear a filter — &quot;Open now&quot; and
-                &quot;Mobile service&quot; only match shops that have verified those details.
-              </p>
+              {bizType === "truck_stop" ? (
+                <>
+                  <p className="display text-lg font-semibold">Truck stops are coming soon.</p>
+                  <p className="mt-1 text-sm text-steel">
+                    We&apos;re curating a verified network of truck stops — nothing to show here yet.
+                    Switch back to <strong>All</strong> or <strong>Dealerships</strong> to keep browsing.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="display text-lg font-semibold">No shops found here.</p>
+                  <p className="mt-1 text-sm text-steel">
+                    Try a wider radius, a nearby city, or clear a filter — &quot;Open now&quot; and
+                    &quot;Mobile service&quot; only match shops that have verified those details.
+                  </p>
+                </>
+              )}
             </div>
           ) : (
             <div className="space-y-2 p-2.5">
@@ -371,7 +382,6 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                 const rating = b.rating_count > 0 ? b.rating_avg : b.google_rating;
                 const ratingCount = b.rating_count > 0 ? b.rating_count : b.google_rating_count;
                 const onGoogle = b.rating_count === 0 && b.google_rating != null;
-                const kind = b.google_primary_type ?? CATEGORY_LABELS[b.category] ?? b.category;
                 // Only render the badges row when it would hold something, so the
                 // many plain directory listings stay a tidy two-line card.
                 const hasBadges =
@@ -404,7 +414,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                           </span>
                         )}
                       </div>
-                      {/* One tidy line: rating · type · city · status, type truncates. */}
+                      {/* One tidy line: rating · city. No verbose Google type. */}
                       <div className="mt-0.5 flex min-w-0 items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-[13px] text-steel">
                         {rating != null ? (
                           <span className="shrink-0">
@@ -417,9 +427,12 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                         ) : (
                           <span className="shrink-0 text-faint">No reviews</span>
                         )}
-                        <span className="text-line">·</span>
-                        <span className="truncate">{kind}</span>
-                        {b.city && <span className="shrink-0 text-faint">· {b.city}, {b.state}</span>}
+                        {b.city && (
+                          <>
+                            <span className="text-line">·</span>
+                            <span className="truncate">{b.city}, {b.state}</span>
+                          </>
+                        )}
                       </div>
                       {status.kind !== "unknown" && (
                         <p className={`mt-0.5 text-xs font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>

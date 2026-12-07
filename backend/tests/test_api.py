@@ -424,9 +424,9 @@ class TestUniversalSearch:
         names = {i["name"] for i in r["items"]}
         assert names == {"Big Rig Dealer", "City Car Dealer"}
 
+        # Truck stops are an intentional empty placeholder (no curated data yet).
         r2 = client.get("/api/search", params={"biz_type": "truck_stop"}).json()
-        names2 = {i["name"] for i in r2["items"]}
-        assert names2 == {"Pilot Truck Stop"}
+        assert r2["total"] == 0 and r2["items"] == []
 
         # An unknown value is rejected by the query validator (422), never silently
         # ignored.

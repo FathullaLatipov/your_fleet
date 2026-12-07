@@ -165,11 +165,14 @@ def _apply_filters(f: SearchFilters, params: dict, conditions: list[str]) -> str
     if f.category:
         params["category"] = f.category
         conditions.append("b.category = :category")
-    # Google-type facet: dealerships ("Truck dealer"/"Car dealer") and truck
-    # stops are identified by the enriched Google primary type, not our category.
-    _BIZ_TYPE_PATTERNS = {"dealership": "%dealer%", "truck_stop": "%truck stop%"}
-    if f.biz_type in _BIZ_TYPE_PATTERNS:
-        params["biz_type"] = _BIZ_TYPE_PATTERNS[f.biz_type]
+    # Google-type facet. Dealerships ("Truck dealer"/"Car dealer") are keyed off
+    # the enriched Google primary type. Truck stops have no curated data yet, so
+    # the facet deliberately returns an empty "coming soon" result rather than
+    # the few mislabeled Google hits.
+    if f.biz_type == "truck_stop":
+        conditions.append("false")
+    elif f.biz_type == "dealership":
+        params["biz_type"] = "%dealer%"
         conditions.append("b.google_primary_type ILIKE :biz_type")
     extra_cols = ", NULL::int AS service_price_cents"
     if f.service_slug:
