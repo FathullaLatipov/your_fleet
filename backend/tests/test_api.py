@@ -414,6 +414,16 @@ class TestUniversalSearch:
         assert r["resolved_location"] is not None
         assert any(i["name"] == "Carlin Diesel" for i in r["items"])
 
+    def test_geocode_falls_back_to_osm(self, monkeypatch):
+        # When Google is unavailable (no key / no billing), geocoding still works
+        # via the free OpenStreetMap fallback.
+        from app.services import google_places as g
+        g._geocode_cache.clear()
+        monkeypatch.setattr(g, "_geocode_via_geocoding_api", lambda *a: None)
+        monkeypatch.setattr(g, "_geocode_via_places", lambda *a: None)
+        monkeypatch.setattr(g, "_geocode_via_nominatim", lambda *a: (39.6, -119.2))
+        assert g.geocode_address("1575 E Newlands Dr, Fernley, NV") == (39.6, -119.2)
+
     def test_shop_name_is_not_geocoded(self, client, db, monkeypatch):
         # A bare shop name must stay a free-text search, never a geocode call.
         from app.services import google_places

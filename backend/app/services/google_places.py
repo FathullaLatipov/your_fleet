@@ -29,6 +29,10 @@ from app.models import Business, BusinessCategory, utcnow
 
 SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 GEOCODE_URL = "https://maps.googleapis.com/maps/api/geocode/json"
+# Free, no-billing fallback geocoder (OpenStreetMap). Usage policy: a real
+# User-Agent, <=1 req/s, no bulk — fine for an interactive, cached search box.
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_UA = "YourFleet/1.0 (truck-repair marketplace geocoding)"
 
 # Cache geocoded addresses in-process: a search hits /search and /search/map,
 # so the same address would otherwise be geocoded twice per query. Results are
@@ -49,6 +53,20 @@ def _geocode_via_geocoding_api(query: str, key: str, timeout: float) -> tuple[fl
     if data.get("status") == "OK":
         loc = data["results"][0]["geometry"]["location"]
         return (float(loc["lat"]), float(loc["lng"]))
+    return None
+
+
+def _geocode_via_nominatim(query: str, key: str, timeout: float) -> tuple[float, float] | None:
+    """Free OpenStreetMap geocoder — no key, no billing. US-only. Last resort
+    so the address search works even when the Google project has no billing."""
+    resp = httpx.get(NOMINATIM_URL, timeout=timeout,
+                     headers={"User-Agent": NOMINATIM_UA},
+                     params={"q": query, "format": "json", "limit": 1,
+                             "countrycodes": "us"})
+    resp.raise_for_status()
+    arr = resp.json()
+    if arr:
+        return (float(arr[0]["lat"]), float(arr[0]["lon"]))
     return None
 
 
@@ -78,19 +96,23 @@ def geocode_address(query: str, *, timeout: float = 6.0) -> tuple[float, float] 
     requests fail, or Google finds nothing — callers treat None as "couldn't
     locate" and fall back to a plain name search.
     """
-    key = get_settings().google_places_api_key
-    if not key:
-        return None
     norm = " ".join(query.lower().split())
     if not norm:
         return None
     hit = _geocode_cache.get(norm)
     if hit is not None and hit[1] > time.monotonic():
         return hit[0]
+    key = get_settings().google_places_api_key
+    # Google first (precise) when the project has billing; OpenStreetMap always
+    # last so an address still resolves with no key / no billing.
+    attempts = []
+    if key:
+        attempts += [_geocode_via_geocoding_api, _geocode_via_places]
+    attempts.append(_geocode_via_nominatim)
     result: tuple[float, float] | None = None
-    for attempt in (_geocode_via_geocoding_api, _geocode_via_places):
+    for attempt in attempts:
         try:
-            result = attempt(query, key, timeout)
+            result = attempt(query, key or "", timeout)
         except Exception:  # noqa: BLE001 - best-effort; try the next source
             result = None
         if result is not None:
