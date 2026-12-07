@@ -424,6 +424,20 @@ class TestUniversalSearch:
         monkeypatch.setattr(g, "_geocode_via_nominatim", lambda *a: (39.6, -119.2))
         assert g.geocode_address("1575 E Newlands Dr, Fernley, NV") == (39.6, -119.2)
 
+    def test_geocode_strips_unit_and_retries(self, monkeypatch):
+        # A messy street line ("Bldg C") fails strict geocoders; the simplified
+        # variant without the unit must still resolve.
+        from app.services import google_places as g
+        g._geocode_cache.clear()
+
+        def only_without_unit(addr, key, timeout):
+            return (1.0, 2.0) if "bldg" not in addr.lower() else None
+
+        monkeypatch.setattr(g, "_geocode_via_geocoding_api", lambda *a: None)
+        monkeypatch.setattr(g, "_geocode_via_places", lambda *a: None)
+        monkeypatch.setattr(g, "_geocode_via_nominatim", only_without_unit)
+        assert g.geocode_address("1 Main St Bldg C, Town, NV 89408") == (1.0, 2.0)
+
     def test_shop_name_is_not_geocoded(self, client, db, monkeypatch):
         # A bare shop name must stay a free-text search, never a geocode call.
         from app.services import google_places

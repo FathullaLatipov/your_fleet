@@ -14,6 +14,7 @@ Compliance notes:
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -40,6 +41,34 @@ NOMINATIM_UA = "YourFleet/1.0 (truck-repair marketplace geocoding)"
 _GEOCODE_TTL_S = 3600.0
 _GEOCODE_MAX = 512
 _geocode_cache: dict[str, tuple[tuple[float, float] | None, float]] = {}
+
+# Building/unit designators that free geocoders (esp. Nominatim) choke on.
+_UNIT_RE = re.compile(
+    r"\b(?:bldg|building|ste|suite|apt|apartment|unit|rm|room|fl|floor|lot|trlr|#)\.?\s*\w*",
+    re.IGNORECASE,
+)
+
+
+def _address_variants(query: str) -> list[str]:
+    """Progressively simpler forms of an address, most specific first.
+
+    A strict geocoder returns nothing for "123 Main St Bldg C, Town, ST 00000",
+    so we also try it without the unit ("123 Main St, Town, ST 00000") and, as a
+    backstop, the locality tail ("Town, ST 00000") — still useful for centering
+    the map and searching the surrounding area.
+    """
+    out: list[str] = []
+
+    def add(s: str) -> None:
+        s = re.sub(r"\s{2,}", " ", s).replace(" ,", ",").strip().strip(",").strip()
+        if s and s.lower() not in {x.lower() for x in out}:
+            out.append(s)
+
+    add(query)
+    add(_UNIT_RE.sub("", query))
+    if "," in query:
+        add(query.split(",", 1)[1])
+    return out
 
 
 def _geocode_via_geocoding_api(query: str, key: str, timeout: float) -> tuple[float, float] | None:
@@ -109,12 +138,17 @@ def geocode_address(query: str, *, timeout: float = 6.0) -> tuple[float, float] 
     if key:
         attempts += [_geocode_via_geocoding_api, _geocode_via_places]
     attempts.append(_geocode_via_nominatim)
+    # Try progressively simpler address forms so a messy street line (unit,
+    # building) still resolves — each form against every geocoder, first wins.
     result: tuple[float, float] | None = None
-    for attempt in attempts:
-        try:
-            result = attempt(query, key or "", timeout)
-        except Exception:  # noqa: BLE001 - best-effort; try the next source
-            result = None
+    for variant in _address_variants(query):
+        for attempt in attempts:
+            try:
+                result = attempt(variant, key or "", timeout)
+            except Exception:  # noqa: BLE001 - best-effort; try the next source
+                result = None
+            if result is not None:
+                break
         if result is not None:
             break
     if len(_geocode_cache) >= _GEOCODE_MAX:
