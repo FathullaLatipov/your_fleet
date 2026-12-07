@@ -5,7 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { Suspense, useCallback, useEffect, useState } from "react";
 
-import { GoogleRating, Stars, TrustBadges } from "@/components/badges";
+import { TrustBadges } from "@/components/badges";
 import { Loader } from "@/components/Loader";
 import { ShopImage } from "@/components/ShopImage";
 import { api } from "@/lib/api";
@@ -240,19 +240,6 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               <option key={slug} value={slug}>{name}</option>
             ))}
           </select>
-          <div className="segmented mx-auto" role="group" aria-label="Business type">
-            {BIZ_TYPES.map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                data-on={bizType === key}
-                aria-pressed={bizType === key}
-                onClick={() => setParam({ biz_type: bizType === key ? null : key })}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
           {hasPoint && (
             <select
               className="field !w-34"
@@ -266,7 +253,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             </select>
           )}
           <select
-            className="field !w-44"
+            className="field !w-44 ml-auto"
             value={sort}
             onChange={(e) => setParam({ sort: e.target.value })}
             aria-label="Sort order"
@@ -299,6 +286,32 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             </div>
           );
         })()}
+        {/* Browse-by-type: a clear, separate row at the bottom of the toolbar. */}
+        <div className="mt-3 flex flex-wrap items-center gap-2.5 border-t border-line/70 pt-3">
+          <span className="text-xs font-semibold uppercase tracking-wide text-faint">Browse</span>
+          <div className="segmented" role="group" aria-label="Business type">
+            {BIZ_TYPES.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                data-on={bizType === key}
+                aria-pressed={bizType === key}
+                onClick={() => setParam({ biz_type: bizType === key ? null : key })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {bizType && (
+            <button
+              type="button"
+              className="text-xs font-semibold text-steel underline-offset-2 hover:text-ink hover:underline"
+              onClick={() => setParam({ biz_type: null })}
+            >
+              Clear
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Mobile map/list toggle */}
@@ -355,6 +368,16 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               </p>
               {items.map((b) => {
                 const status = openStatus(b.hours);
+                const rating = b.rating_count > 0 ? b.rating_avg : b.google_rating;
+                const ratingCount = b.rating_count > 0 ? b.rating_count : b.google_rating_count;
+                const onGoogle = b.rating_count === 0 && b.google_rating != null;
+                const kind = b.google_primary_type ?? CATEGORY_LABELS[b.category] ?? b.category;
+                // Only render the badges row when it would hold something, so the
+                // many plain directory listings stay a tidy two-line card.
+                const hasBadges =
+                  !!assignWo || b.partner_status === "active" || b.is_verified ||
+                  b.is_claimed || b.is_mobile_service || b.accepts_emergency ||
+                  b.price_from_cents != null;
                 return (
                   <Link
                     key={b.id}
@@ -369,8 +392,8 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                       category={b.category}
                       photoPath={b.photo_path}
                       hasGooglePhoto={b.has_google_photo}
-                      width={176}
-                      className="h-[66px] w-[88px] shrink-0 self-center rounded-lg"
+                      width={144}
+                      className="h-14 w-[72px] shrink-0 self-center rounded-lg"
                     />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline justify-between gap-2">
@@ -381,49 +404,57 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0 text-[13px] text-steel">
-                        {b.rating_count > 0 ? (
-                          <Stars avg={b.rating_avg} count={b.rating_count} />
-                        ) : b.google_rating != null ? (
-                          <GoogleRating rating={b.google_rating} count={b.google_rating_count} />
+                      {/* One tidy line: rating · type · city · status, type truncates. */}
+                      <div className="mt-0.5 flex min-w-0 items-center gap-x-1.5 overflow-hidden whitespace-nowrap text-[13px] text-steel">
+                        {rating != null ? (
+                          <span className="shrink-0">
+                            <span className="font-semibold text-amber-ink">{rating.toFixed(1)}★</span>
+                            {onGoogle && <span className="text-faint"> Google</span>}
+                            {ratingCount != null && ratingCount > 0 && (
+                              <span className="text-faint"> ({ratingCount.toLocaleString()})</span>
+                            )}
+                          </span>
                         ) : (
-                          <Stars avg={null} count={0} />
+                          <span className="shrink-0 text-faint">No reviews</span>
                         )}
-                        <span className="truncate">{b.google_primary_type ?? CATEGORY_LABELS[b.category] ?? b.category}</span>
-                        {b.city && <span className="shrink-0">· {b.city}, {b.state}</span>}
-                        {status.kind !== "unknown" && (
-                          <span className={`shrink-0 font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>
-                            · {status.label}
-                          </span>
-                        )}
+                        <span className="text-line">·</span>
+                        <span className="truncate">{kind}</span>
+                        {b.city && <span className="shrink-0 text-faint">· {b.city}, {b.state}</span>}
                       </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
-                        {assignWo && (
-                          <button
-                            className="btn !px-3 !py-0.5 !text-xs"
-                            disabled={assigning !== ""}
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void assignShop(b.id);
-                            }}
-                          >
-                            {assigning === b.id ? "Assigning…" : "Assign"}
-                          </button>
-                        )}
-                        <TrustBadges b={b} compact />
-                        {b.is_mobile_service && (
-                          <span className="rounded bg-pine-wash px-1.5 py-0.5 text-[11px] font-medium text-pine">Mobile</span>
-                        )}
-                        {b.accepts_emergency && (
-                          <span className="rounded bg-danger-wash px-1.5 py-0.5 text-[11px] font-medium text-danger">Emergency</span>
-                        )}
-                        {b.price_from_cents != null && (
-                          <span className="ml-auto text-[13px] font-semibold text-ink">
-                            from {fmtUsd(b.price_from_cents)}
-                          </span>
-                        )}
-                      </div>
+                      {status.kind !== "unknown" && (
+                        <p className={`mt-0.5 text-xs font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>
+                          {status.label}
+                        </p>
+                      )}
+                      {hasBadges && (
+                        <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                          {assignWo && (
+                            <button
+                              className="btn !px-3 !py-0.5 !text-xs"
+                              disabled={assigning !== ""}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void assignShop(b.id);
+                              }}
+                            >
+                              {assigning === b.id ? "Assigning…" : "Assign"}
+                            </button>
+                          )}
+                          <TrustBadges b={b} compact />
+                          {b.is_mobile_service && (
+                            <span className="rounded bg-pine-wash px-1.5 py-0.5 text-[11px] font-medium text-pine">Mobile</span>
+                          )}
+                          {b.accepts_emergency && (
+                            <span className="rounded bg-danger-wash px-1.5 py-0.5 text-[11px] font-medium text-danger">Emergency</span>
+                          )}
+                          {b.price_from_cents != null && (
+                            <span className="ml-auto text-[13px] font-semibold text-ink">
+                              from {fmtUsd(b.price_from_cents)}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </Link>
                 );
