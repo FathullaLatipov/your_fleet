@@ -414,6 +414,33 @@ class TestUniversalSearch:
         assert r["resolved_location"] is not None
         assert any(i["name"] == "Carlin Diesel" for i in r["items"])
 
+    def test_raw_coordinates_resolve_to_exact_point(self, client, db, monkeypatch):
+        # Pasting "lat, lng" should land on that exact spot — no geocoder call.
+        from app.services import google_places
+
+        def boom(*a, **k):
+            raise AssertionError("coordinates should not be geocoded")
+
+        monkeypatch.setattr(google_places, "geocode_address", boom)
+        make_business(db, "Twin Cities Diesel", lat=44.84, lng=-93.01,
+                      city="South St Paul", state="MN")
+        r = client.get("/api/search",
+                       params={"location": "44.843136, -93.013954"}).json()
+        assert r["resolved_query"]["mode"] == "area"
+        loc = r["resolved_location"]
+        assert loc is not None
+        assert abs(loc["lat"] - 44.843136) < 1e-4 and abs(loc["lng"] + 93.013954) < 1e-4
+        assert any(i["name"] == "Twin Cities Diesel" for i in r["items"])
+
+    def test_zip_is_not_mistaken_for_coordinates(self, db):
+        # A 5-digit ZIP has one token, so it never parses as a lat/lng pair.
+        from app.services.geo import _parse_latlng
+        assert _parse_latlng("89408") is None
+        assert _parse_latlng("44.84, -93.01") == (44.84, -93.01)
+        assert _parse_latlng("44.84 -93.01") == (44.84, -93.01)
+        # Out-of-US values are rejected (so they can fall through to geocoding).
+        assert _parse_latlng("0, 0") is None
+
     def test_geocode_falls_back_to_osm(self, monkeypatch):
         # When Google is unavailable (no key / no billing), geocoding still works
         # via the free OpenStreetMap fallback.

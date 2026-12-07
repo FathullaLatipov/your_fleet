@@ -296,6 +296,25 @@ CATEGORY_KEYWORDS = {
 }
 
 
+def _parse_latlng(q: str) -> tuple[float, float] | None:
+    """A raw 'lat, lng' / 'lat lng' pair -> that exact point (US bounds only).
+
+    Pasting coordinates should land on the typed spot, not round-trip through a
+    geocoder. Bounded to plausible continental-US + AK/HI values so a ZIP like
+    '10001' or a street number never looks like a coordinate pair.
+    """
+    parts = q.replace(",", " ").split()
+    if len(parts) != 2:
+        return None
+    try:
+        lat, lng = float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
+    if 15.0 <= lat <= 72.0 and -170.0 <= lng <= -50.0:
+        return lat, lng
+    return None
+
+
 def _looks_like_address(q: str) -> bool:
     """A street address or an out-of-dataset place, not a shop-name search.
 
@@ -322,6 +341,9 @@ def resolve_query(db: Session, raw: str) -> dict:
         return {"mode": "state", "state": q.upper()}
     if low in US_STATES:
         return {"mode": "state", "state": US_STATES[low]}
+    coords = _parse_latlng(q)
+    if coords is not None:
+        return {"mode": "point", "lat": coords[0], "lng": coords[1]}
     point = locate_area(db, q)
     if point is not None:
         return {"mode": "point", "lat": point[0], "lng": point[1]}

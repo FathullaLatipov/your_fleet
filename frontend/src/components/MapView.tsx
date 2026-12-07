@@ -28,6 +28,16 @@ function pinIcon(b: MapPoint, active: boolean) {
 const esc = (s: string) =>
   s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
+function searchIcon() {
+  return L.divIcon({
+    className: "",
+    html: `<div class="yf-search"><span></span></div>`,
+    iconSize: [34, 34],
+    iconAnchor: [17, 17],
+    popupAnchor: [0, -14],
+  });
+}
+
 function ClusterLayer({
   items,
   activeId,
@@ -45,6 +55,7 @@ function ClusterLayer({
 }) {
   const map = useMap();
   const groupRef = useRef<L.MarkerClusterGroup | null>(null);
+  const searchRef = useRef<L.Marker | null>(null);
   const fitted = useRef("");
 
   // Recenter on the searched/geocoded point when there are no shops to fit to —
@@ -53,6 +64,31 @@ function ClusterLayer({
     if (!center || items.length) return;
     map.setView([center.lat, center.lng], 10);
   }, [center, items.length, map]);
+
+  // A distinct, always-on-top marker for the exact place the user searched,
+  // so the result list is clearly anchored to a point on the map.
+  useEffect(() => {
+    if (searchRef.current) {
+      map.removeLayer(searchRef.current);
+      searchRef.current = null;
+    }
+    if (!center) return;
+    const marker = L.marker([center.lat, center.lng], {
+      icon: searchIcon(),
+      zIndexOffset: 1000,
+      interactive: true,
+      keyboard: false,
+    });
+    marker.bindPopup("<strong>Your search</strong><br/>Showing shops near here");
+    marker.addTo(map);
+    searchRef.current = marker;
+    return () => {
+      if (searchRef.current) {
+        map.removeLayer(searchRef.current);
+        searchRef.current = null;
+      }
+    };
+  }, [center, map]);
 
   useEffect(() => {
     const group = L.markerClusterGroup({
@@ -97,13 +133,17 @@ function ClusterLayer({
       marker.on("click", () => onSelect(b.id));
       group.addLayer(marker);
     }
-    const key = items.map((i) => i.id).join(",");
+    const centerKey = center ? `${center.lat},${center.lng}` : "";
+    const key = `${centerKey}|${items.map((i) => i.id).join(",")}`;
     if (items.length && key !== fitted.current) {
       fitted.current = key;
-      const bounds = L.latLngBounds(items.map((i) => [i.lat, i.lng] as [number, number]));
+      const pts = items.map((i) => [i.lat, i.lng] as [number, number]);
+      // Keep the searched point in view so the results stay anchored to it.
+      if (center) pts.push([center.lat, center.lng]);
+      const bounds = L.latLngBounds(pts);
       map.fitBounds(bounds.pad(0.15), { maxZoom: 12 });
     }
-  }, [items, activeId, map, onSelect, onAssign, profileQuery]);
+  }, [items, activeId, map, onSelect, onAssign, profileQuery, center]);
 
   return null;
 }
