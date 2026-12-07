@@ -829,6 +829,9 @@ class WorkOrder(Base):
     # recommended service, questions for the shop). Advisory; feeds the future
     # AI call agent. None until the user runs "Analyze".
     ai_analysis: Mapped[dict | None] = mapped_column()
+    # When the request came from a Telegram chat (the group/DM the driver used),
+    # so booking confirmation + shop address can be posted back there.
+    tg_chat_id: Mapped[int | None] = mapped_column(BigInteger)
     # Assigned shop: a directory listing and/or a free-text name.
     business_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("businesses.id"))
     shop_name: Mapped[str | None] = mapped_column(String(255))

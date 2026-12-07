@@ -11,7 +11,7 @@ from app.models import (
 from app.services import telegram as tg
 from sqlalchemy import select
 from tests.test_api import client  # noqa: F401
-from tests.test_fleet import fleet_user
+from tests.test_fleet import add_vehicle, fleet_user
 
 
 class FakeClient:
@@ -19,8 +19,18 @@ class FakeClient:
         self.sent = []       # (chat_id, text)
         self.webapps = []    # (chat_id, url)
         self.links = []      # (chat_id, url) from send_link_button
+        self.buttons = []    # (chat_id, callback_data) from send_inline
         self.file_bytes = file_bytes
         self.downloaded = []  # file_paths requested via download_file
+
+    def send_inline(self, chat_id, text, rows):
+        self.sent.append((chat_id, text))
+        for row in rows:
+            for b in row:
+                if "web_app" in b:
+                    self.webapps.append((chat_id, b["web_app"]["url"]))
+                elif "callback_data" in b:
+                    self.buttons.append((chat_id, b["callback_data"]))
 
     def send_message(self, chat_id, text, buttons=None):
         self.sent.append((chat_id, text))
@@ -217,3 +227,101 @@ class TestTelegramLinking:
         # In a group the bot posts a plain URL link (not a web_app button).
         assert fc.links and f"t={tok.token}" in fc.links[0][1]
         assert not fc.webapps
+
+
+def _cb(uid, chat_id, data):
+    return {"update_id": uid, "callback_query": {
+        "id": "cb1", "data": data, "from": {"first_name": "Rick"},
+        "message": {"chat": {"id": chat_id, "type": "private"}}}}
+
+
+def _loc_msg(uid, chat_id, lat, lng):
+    return {"update_id": uid, "message": {"chat": {"id": chat_id, "type": "private"},
+            "from": {"first_name": "Rick"}, "location": {"latitude": lat, "longitude": lng}}}
+
+
+class TestServiceRequest:
+    def test_full_flow_truck_matched(self, client, db, monkeypatch):
+        from app.models import WorkOrder, WorkOrderServiceType
+        from app.services import gemini
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        u, h = fleet_user(client, db, "req1@example.com")
+        add_vehicle(client, h, unit="101")
+        db.add(TelegramLink(chat_id=7001, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 7001, "/request"), fc)
+        tg.handle_update(db, states, _msg(2, 7001, "truck 101, left steer losing air"), fc)
+        assert any(d == "req:move:no" for _, d in fc.buttons)  # bot asked "can it move?"
+        tg.handle_update(db, states, _cb(3, 7001, "req:move:no"), fc)  # not drivable
+        tg.handle_update(db, states, _msg(4, 7001, "Fernley, NV"), fc)
+        wo = db.execute(select(WorkOrder).where(WorkOrder.owner_user_id == u.id)).scalar_one()
+        assert wo.vehicle_id is not None
+        assert wo.service_type == WorkOrderServiceType.TOWING  # can't move -> towing
+        assert wo.tg_chat_id == 7001 and wo.location_text == "Fernley, NV"
+        assert "left steer" in wo.description
+        assert any("Work order WO-" in t for _, t in fc.sent)
+        assert states == {}  # conversation cleared
+
+    def test_asks_which_truck_then_shared_pin(self, client, db, monkeypatch):
+        from app.models import WorkOrder, WorkOrderServiceType
+        from app.services import gemini
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        u, h = fleet_user(client, db, "req2@example.com")
+        add_vehicle(client, h, unit="202")
+        db.add(TelegramLink(chat_id=7002, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 7002, "/request"), fc)
+        tg.handle_update(db, states, _msg(2, 7002, "air leak somewhere"), fc)  # no unit named
+        assert any("Which truck" in t for _, t in fc.sent)
+        tg.handle_update(db, states, _msg(3, 7002, "999"), fc)  # not in fleet
+        assert any("couldn't find truck" in t for _, t in fc.sent)
+        tg.handle_update(db, states, _msg(4, 7002, "202"), fc)  # correct unit
+        assert any(d == "req:move:yes" for _, d in fc.buttons)
+        tg.handle_update(db, states, _cb(5, 7002, "req:move:yes"), fc)  # drivable
+        tg.handle_update(db, states, _loc_msg(6, 7002, 39.6, -119.2), fc)  # shared pin
+        wo = db.execute(select(WorkOrder).where(WorkOrder.owner_user_id == u.id)).scalar_one()
+        assert wo.service_type == WorkOrderServiceType.REPAIR  # drivable -> repair
+        assert wo.location_lat == 39.6 and wo.location_lng == -119.2
+
+    def test_cancel_clears_flow(self, client, db):
+        u, _ = fleet_user(client, db, "req3@example.com")
+        db.add(TelegramLink(chat_id=7003, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 7003, "/request"), fc)
+        assert (7003, 0) in states
+        tg.handle_update(db, states, _msg(2, 7003, "/cancel"), fc)
+        assert (7003, 0) not in states
+
+    def test_request_without_link_prompts_connect(self, client, db):
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 7004, "/request truck 1 is down"), fc)
+        assert any("not connected" in t for _, t in fc.sent)
+
+    def test_shop_assigned_posts_back(self, client, db, monkeypatch):
+        # Assigning a shop to a Telegram-origin work order schedules a post-back
+        # and the endpoint still succeeds (the send itself is best-effort).
+        from app.models import Business, WorkOrder
+        from app.services import gemini
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        u, h = fleet_user(client, db, "req5@example.com")
+        add_vehicle(client, h, unit="303")
+        db.add(TelegramLink(chat_id=7005, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 7005, "/request truck 303 brakes grinding"), fc)
+        tg.handle_update(db, states, _cb(2, 7005, "req:move:yes"), fc)
+        tg.handle_update(db, states, _msg(3, 7005, "Reno, NV"), fc)
+        wo = db.execute(select(WorkOrder).where(WorkOrder.owner_user_id == u.id)).scalar_one()
+
+        sent = {}
+        from app.services import telegram as tgmod
+        monkeypatch.setattr(tgmod, "notify_tg_shop_assigned",
+                            lambda *a, **k: sent.setdefault("args", a))
+        r = client.post(f"/api/fleet/work-orders/{wo.id}/assign-shop", headers=h,
+                        json={"shop_name": "Santos Truck Repair"})
+        assert r.status_code == 200
+        # background task scheduled with this chat id and WO number
+        assert sent["args"][0] == 7005 and sent["args"][1] == wo.wo_number
+
+    def test_notify_without_token_is_safe(self):
+        from app.services.telegram import notify_tg_shop_assigned
+        notify_tg_shop_assigned(123, 5, "Santos Repair")  # no token -> no-op, no raise

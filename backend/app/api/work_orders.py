@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -80,6 +80,34 @@ def _event(db: Session, wo: WorkOrder, actor: User, note: str | None = None,
         to_status=to_status.value if to_status else None,
         note=note,
     ))
+
+
+def create_work_order_row(
+    db: Session, *, owner_user_id, actor_id, vehicle_id=None, trailer_id=None,
+    driver_id=None, service_type: WorkOrderServiceType = WorkOrderServiceType.REPAIR,
+    priority: WorkOrderPriority = WorkOrderPriority.NORMAL, description: str,
+    location_text: str | None = None, location_lat: float | None = None,
+    location_lng: float | None = None, ai_analysis: dict | None = None,
+    tg_chat_id: int | None = None,
+) -> WorkOrder:
+    """Create a work order (+ its opening event) for one carrier. Shared by the
+    web form endpoint and the Telegram "request service" flow. Assigns the next
+    per-owner wo_number; the caller commits."""
+    next_no = (db.execute(
+        select(func.max(WorkOrder.wo_number)).where(WorkOrder.owner_user_id == owner_user_id)
+    ).scalar() or 0) + 1
+    wo = WorkOrder(
+        owner_user_id=owner_user_id, wo_number=next_no,
+        vehicle_id=vehicle_id, trailer_id=trailer_id, driver_id=driver_id,
+        service_type=service_type, priority=priority, description=description.strip(),
+        location_text=location_text, location_lat=location_lat, location_lng=location_lng,
+        ai_analysis=ai_analysis, tg_chat_id=tg_chat_id,
+    )
+    db.add(wo)
+    db.flush()
+    db.add(WorkOrderEvent(work_order_id=wo.id, actor_id=actor_id,
+                          to_status=WorkOrderStatus.OPEN.value, note="Request created"))
+    return wo
 
 
 def _transition(db: Session, wo: WorkOrder, actor: User,
@@ -286,20 +314,13 @@ def create_work_order(body: WorkOrderIn, user: User = Depends(fleet_user),
 
         ai_analysis = normalize_triage(body.ai_analysis)
 
-    next_no = (db.execute(
-        select(func.max(WorkOrder.wo_number)).where(WorkOrder.owner_user_id == user.id)
-    ).scalar() or 0) + 1
-    wo = WorkOrder(
-        owner_user_id=user.id, wo_number=next_no,
-        vehicle_id=body.vehicle_id, trailer_id=trailer_id,
-        driver_id=driver_id, service_type=body.service_type,
-        priority=body.priority, description=body.description.strip(),
-        location_text=location_text, location_lat=location_lat, location_lng=location_lng,
-        ai_analysis=ai_analysis,
+    wo = create_work_order_row(
+        db, owner_user_id=user.id, actor_id=user.id,
+        vehicle_id=body.vehicle_id, trailer_id=trailer_id, driver_id=driver_id,
+        service_type=body.service_type, priority=body.priority,
+        description=body.description, location_text=location_text,
+        location_lat=location_lat, location_lng=location_lng, ai_analysis=ai_analysis,
     )
-    db.add(wo)
-    db.flush()
-    _event(db, wo, user, note="Request created", to_status=WorkOrderStatus.OPEN)
     db.commit()
     return _wo_out(db, wo, detail=True)
 
@@ -367,8 +388,8 @@ class AssignIn(BaseModel):
 
 
 @router.post("/{wo_id}/assign-shop")
-def assign_shop(wo_id: uuid.UUID, body: AssignIn, user: User = Depends(fleet_user),
-                db: Session = Depends(get_db)):
+def assign_shop(wo_id: uuid.UUID, body: AssignIn, background: BackgroundTasks,
+                user: User = Depends(fleet_user), db: Session = Depends(get_db)):
     """Assign Shop Directly — from the map/profile picker or by name.
 
     Works while the order is open or still looking for a shop; an open order
@@ -398,6 +419,11 @@ def assign_shop(wo_id: uuid.UUID, body: AssignIn, user: User = Depends(fleet_use
     else:
         _event(db, wo, user, note=note)
     db.commit()
+    # If this request came from a Telegram chat, post the booked shop + address back.
+    if wo.tg_chat_id:
+        from app.services.telegram import notify_tg_shop_assigned
+        background.add_task(notify_tg_shop_assigned, wo.tg_chat_id, wo.wo_number,
+                            wo.shop_name, wo.business_id)
     return _wo_out(db, wo, detail=True)
 
 
