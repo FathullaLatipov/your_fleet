@@ -29,6 +29,12 @@ interface Facets {
 
 // Each chip appears only when the platform has shops it can match,
 // so filters never lead to a guaranteed-empty result.
+// Google-type facet shown as a centered segmented control in the toolbar.
+const BIZ_TYPES: [key: string, label: string][] = [
+  ["dealership", "Dealerships"],
+  ["truck_stop", "Truck stops"],
+];
+
 const CHIP_FILTERS: [key: string, label: string, facet: keyof Facets][] = [
   ["partners", "Partners", "partners"],
   ["offers", "With offers", "with_offers"],
@@ -87,6 +93,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
   const lat = params.get("lat");
   const lng = params.get("lng");
   const category = params.get("category") ?? "";
+  const bizType = params.get("biz_type") ?? "";
   const radius = params.get("radius") ?? "50";
   const sort = params.get("sort") ?? "distance";
   const page = Math.max(1, Number(params.get("page") ?? "1"));
@@ -118,6 +125,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         radius_miles: radius,
         category: category || undefined,
         service: params.get("service") ?? undefined,
+        biz_type: bizType || undefined,
         partner_only: flag("partners"),
         has_offer: flag("offers"),
         verified_only: flag("verified"),
@@ -147,6 +155,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         radius_miles: radius,
         category: category || undefined,
         service: params.get("service") ?? undefined,
+        biz_type: bizType || undefined,
         partner_only: flag("partners"),
         has_offer: flag("offers"),
         verified_only: flag("verified"),
@@ -231,6 +240,19 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               <option key={slug} value={slug}>{name}</option>
             ))}
           </select>
+          <div className="segmented mx-auto" role="group" aria-label="Business type">
+            {BIZ_TYPES.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                data-on={bizType === key}
+                aria-pressed={bizType === key}
+                onClick={() => setParam({ biz_type: bizType === key ? null : key })}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
           {hasPoint && (
             <select
               className="field !w-34"
@@ -244,7 +266,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             </select>
           )}
           <select
-            className="field !w-44 ml-auto"
+            className="field !w-44"
             value={sort}
             onChange={(e) => setParam({ sort: e.target.value })}
             aria-label="Sort order"
@@ -315,7 +337,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               </p>
             </div>
           ) : (
-            <div className="space-y-2.5 p-3">
+            <div className="space-y-2 p-2.5">
               <p className="px-1 text-sm text-steel">
                 {data!.total.toLocaleString()} shop{data!.total === 1 ? "" : "s"} found
                 {data!.resolved_query && (
@@ -337,7 +359,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                   <Link
                     key={b.id}
                     href={`/business/${b.id}${assignQuery}`}
-                    className="shop-card flex gap-3 !p-3"
+                    className="shop-card flex items-center gap-2.5 !p-2"
                     data-active={b.id === activeId}
                     onMouseEnter={() => setActiveId(b.id)}
                   >
@@ -347,19 +369,19 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                       category={b.category}
                       photoPath={b.photo_path}
                       hasGooglePhoto={b.has_google_photo}
-                      width={264}
-                      className="h-[104px] w-[132px] shrink-0 self-center rounded-md"
+                      width={176}
+                      className="h-[66px] w-[88px] shrink-0 self-center rounded-lg"
                     />
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline justify-between gap-3">
-                        <h3 className="display truncate font-semibold leading-snug">{b.name}</h3>
+                      <div className="flex items-baseline justify-between gap-2">
+                        <h3 className="display truncate text-[15px] font-semibold leading-tight">{b.name}</h3>
                         {b.distance_miles != null && (
-                          <span className="shrink-0 rounded bg-mist px-1.5 py-0.5 text-sm font-semibold text-steel">
+                          <span className="shrink-0 text-xs font-semibold text-steel">
                             {b.distance_miles} mi
                           </span>
                         )}
                       </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-sm text-steel">
+                      <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0 text-[13px] text-steel">
                         {b.rating_count > 0 ? (
                           <Stars avg={b.rating_avg} count={b.rating_count} />
                         ) : b.google_rating != null ? (
@@ -367,20 +389,18 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                         ) : (
                           <Stars avg={null} count={0} />
                         )}
-                        <span>{b.google_primary_type ?? CATEGORY_LABELS[b.category] ?? b.category}</span>
-                        {b.city && <span>{b.city}, {b.state}</span>}
+                        <span className="truncate">{b.google_primary_type ?? CATEGORY_LABELS[b.category] ?? b.category}</span>
+                        {b.city && <span className="shrink-0">· {b.city}, {b.state}</span>}
+                        {status.kind !== "unknown" && (
+                          <span className={`shrink-0 font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>
+                            · {status.label}
+                          </span>
+                        )}
                       </div>
-                      <p
-                        className={`mt-0.5 text-sm font-medium ${
-                          status.kind === "open" ? "text-pine" : status.kind === "closed" ? "text-danger" : "text-faint"
-                        }`}
-                      >
-                        {status.label}
-                      </p>
-                      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                      <div className="mt-1 flex flex-wrap items-center gap-1.5">
                         {assignWo && (
                           <button
-                            className="btn !px-3 !py-1 !text-xs"
+                            className="btn !px-3 !py-0.5 !text-xs"
                             disabled={assigning !== ""}
                             onClick={(e) => {
                               e.preventDefault();
@@ -393,13 +413,13 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                         )}
                         <TrustBadges b={b} compact />
                         {b.is_mobile_service && (
-                          <span className="rounded bg-pine-wash px-1.5 py-0.5 text-xs font-medium text-pine">Mobile</span>
+                          <span className="rounded bg-pine-wash px-1.5 py-0.5 text-[11px] font-medium text-pine">Mobile</span>
                         )}
                         {b.accepts_emergency && (
-                          <span className="rounded bg-danger-wash px-1.5 py-0.5 text-xs font-medium text-danger">Emergency</span>
+                          <span className="rounded bg-danger-wash px-1.5 py-0.5 text-[11px] font-medium text-danger">Emergency</span>
                         )}
                         {b.price_from_cents != null && (
-                          <span className="ml-auto text-sm font-semibold text-ink">
+                          <span className="ml-auto text-[13px] font-semibold text-ink">
                             from {fmtUsd(b.price_from_cents)}
                           </span>
                         )}

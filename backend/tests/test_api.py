@@ -414,6 +414,24 @@ class TestUniversalSearch:
         assert r["resolved_location"] is not None
         assert any(i["name"] == "Carlin Diesel" for i in r["items"])
 
+    def test_biz_type_filters_dealers_and_truck_stops(self, client, db):
+        make_business(db, "Big Rig Dealer", google_primary_type="Truck dealer")
+        make_business(db, "City Car Dealer", google_primary_type="Car dealer")
+        make_business(db, "Pilot Truck Stop", google_primary_type="Truck stop")
+        make_business(db, "Just A Repair Shop", google_primary_type="Truck repair shop")
+
+        r = client.get("/api/search", params={"biz_type": "dealership"}).json()
+        names = {i["name"] for i in r["items"]}
+        assert names == {"Big Rig Dealer", "City Car Dealer"}
+
+        r2 = client.get("/api/search", params={"biz_type": "truck_stop"}).json()
+        names2 = {i["name"] for i in r2["items"]}
+        assert names2 == {"Pilot Truck Stop"}
+
+        # An unknown value is rejected by the query validator (422), never silently
+        # ignored.
+        assert client.get("/api/search", params={"biz_type": "bogus"}).status_code == 422
+
     def test_raw_coordinates_resolve_to_exact_point(self, client, db, monkeypatch):
         # Pasting "lat, lng" should land on that exact spot — no geocoder call.
         from app.services import google_places
