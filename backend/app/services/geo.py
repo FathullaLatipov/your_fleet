@@ -55,6 +55,7 @@ SELECT b.id, b.name, b.category, b.city, b.state, b.phone, b.lat, b.lng,
        b.is_mobile_service, b.accepts_emergency, b.hours,
        b.google_rating, b.google_rating_count, b.google_primary_type,
        (b.google_photo_name IS NOT NULL) AS has_google_photo, b.views_count,
+       b.is_truck_stop, b.amenities,
        (SELECT min(bs.standard_price_cents) FROM business_services bs
         WHERE bs.business_id = b.id AND bs.standard_price_cents IS NOT NULL
        ) AS price_from_cents,
@@ -165,12 +166,11 @@ def _apply_filters(f: SearchFilters, params: dict, conditions: list[str]) -> str
     if f.category:
         params["category"] = f.category
         conditions.append("b.category = :category")
-    # Google-type facet. Dealerships ("Truck dealer"/"Car dealer") are keyed off
-    # the enriched Google primary type. Truck stops have no curated data yet, so
-    # the facet deliberately returns an empty "coming soon" result rather than
-    # the few mislabeled Google hits.
+    # Business-type facet. Dealerships ("Truck dealer"/"Car dealer") are keyed off
+    # the enriched Google primary type. Truck stops are the imported TA/Petro and
+    # STM Tires locations, flagged on the row and carrying their own amenities.
     if f.biz_type == "truck_stop":
-        conditions.append("false")
+        conditions.append("b.is_truck_stop = true")
     elif f.biz_type == "dealership":
         params["biz_type"] = "%dealer%"
         conditions.append("b.google_primary_type ILIKE :biz_type")

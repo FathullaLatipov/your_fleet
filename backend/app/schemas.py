@@ -201,6 +201,8 @@ class BusinessListItem(ORMModel):
     google_primary_type: str | None = None
     has_google_photo: bool = False
     views_count: int = 0
+    is_truck_stop: bool = False
+    amenities: list[str] | None = None
     distance_miles: float | None = None
 
 
@@ -229,6 +231,8 @@ class BusinessDetailOut(ORMModel):
     google_primary_type: str | None = None
     has_google_photo: bool = False
     views_count: int = 0
+    is_truck_stop: bool = False
+    amenities: list[str] | None = None
     is_claimed: bool = False
     is_verified: bool = False
     services: list[BusinessServiceOut] = []

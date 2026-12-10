@@ -11,6 +11,7 @@ import { Loader } from "@/components/Loader";
 import { ShopCover } from "@/components/ShopCover";
 import { ShopImage } from "@/components/ShopImage";
 import { Stars, TrustBadges } from "@/components/badges";
+import { amenityLabel, AMENITY_ICONS, sortAmenities } from "@/lib/amenities";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { openStatus } from "@/lib/hours";
@@ -339,6 +340,22 @@ function BusinessPageInner() {
                 })}
               </ul>
             </section>
+          )}
+
+          {b.amenities && b.amenities.length > 0 && (
+            <SectionCard icon="info" title="Amenities">
+              <div className="flex flex-wrap gap-2">
+                {sortAmenities(b.amenities).map((a) => (
+                  <span
+                    key={a}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-pine-wash px-3 py-1.5 text-sm font-medium text-pine"
+                  >
+                    <span aria-hidden>{AMENITY_ICONS[a] ?? "•"}</span>
+                    {amenityLabel(a)}
+                  </span>
+                ))}
+              </div>
+            </SectionCard>
           )}
 
           <SectionCard icon="wrench" title="Services">

@@ -203,6 +203,16 @@ class Business(Base):
     # Listing page views — fuel for the "drivers are already looking at you" pitch.
     views_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
+    # Truck stops imported from partner location feeds (TA/Petro, STM Tires). They
+    # show in the general finder and under the dedicated "Truck stops" facet.
+    is_truck_stop: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, index=True
+    )
+    # Amenity keys offered at this location, e.g. ["truck_parking", "shower",
+    # "scales", "atm", "restaurant", "roadside", "tire_change", "oil_change"].
+    # Only amenities marked in the source feed are listed; None for ordinary shops.
+    amenities: Mapped[list | None] = mapped_column(JSON)
+
     is_published: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(

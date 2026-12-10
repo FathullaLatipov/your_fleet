@@ -378,6 +378,57 @@ def cmd_make_superadmin(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_seed_truck_stops(args: argparse.Namespace) -> int:
+    """Load imported truck stops (TA/Petro + STM Tires) into the businesses table.
+
+    Idempotent: removes previously-imported, unclaimed truck stops and reloads
+    from app/data/truck_stops.json, so re-running refreshes the dataset.
+    """
+    import json
+    from pathlib import Path
+
+    from sqlalchemy import delete
+
+    from app.importer.normalize import normalize_name
+    from app.models import Business, BusinessCategory
+
+    data_path = Path(__file__).parent / "data" / "truck_stops.json"
+    records = json.loads(data_path.read_text(encoding="utf-8"))
+
+    with SessionLocal() as db:
+        removed = db.execute(
+            delete(Business).where(
+                Business.is_truck_stop.is_(True),
+                Business.owner_user_id.is_(None),
+            )
+        ).rowcount
+        added = 0
+        for rec in records:
+            db.add(Business(
+                name=rec["name"],
+                normalized_name=normalize_name(rec["name"]),
+                category=BusinessCategory(rec["category"]),
+                address_raw=rec.get("address"),
+                city=rec.get("city"),
+                state=rec.get("state"),
+                zip_code=rec.get("zip"),
+                phone=rec.get("phone"),
+                lat=rec["lat"],
+                lng=rec["lng"],
+                is_truck_stop=True,
+                amenities=rec.get("amenities") or None,
+                is_published=True,
+            ))
+            added += 1
+        if args.dry_run:
+            db.rollback()
+            print(f"[dry-run] would remove {removed}, add {added} truck stops")
+            return 0
+        db.commit()
+    print(f"Truck stops: removed {removed} old, added {added}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -389,6 +440,12 @@ def main() -> int:
 
     p_seed = sub.add_parser("seed-services", help="Seed the service-type catalog")
     p_seed.set_defaults(func=cmd_seed_services)
+
+    p_ts = sub.add_parser("seed-truck-stops",
+                          help="Load TA/Petro + STM Tires truck stops with amenities")
+    p_ts.add_argument("--dry-run", action="store_true",
+                      help="Report counts; persist nothing")
+    p_ts.set_defaults(func=cmd_seed_truck_stops)
 
     p_g = sub.add_parser(
         "enrich-google",

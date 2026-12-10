@@ -8,6 +8,7 @@ import { Suspense, useCallback, useEffect, useState } from "react";
 import { TrustBadges } from "@/components/badges";
 import { Loader } from "@/components/Loader";
 import { ShopImage } from "@/components/ShopImage";
+import { amenityLabel, AMENITY_ICONS, sortAmenities } from "@/lib/amenities";
 import { api } from "@/lib/api";
 import { openStatus } from "@/lib/hours";
 import { CATEGORY_LABELS, fmtUsd, type MapPoint, type SearchResponse } from "@/lib/types";
@@ -344,10 +345,10 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             <div className="p-6">
               {bizType === "truck_stop" ? (
                 <>
-                  <p className="display text-lg font-semibold">Truck stops are coming soon.</p>
+                  <p className="display text-lg font-semibold">No truck stops in this area.</p>
                   <p className="mt-1 text-sm text-steel">
-                    We&apos;re curating a verified network of truck stops — nothing to show here yet.
-                    Switch back to <strong>All</strong> or <strong>Dealerships</strong> to keep browsing.
+                    Try a wider radius or a nearby city — our truck-stop network covers the
+                    interstate corridors. Switch back to <strong>All</strong> to see every shop.
                   </p>
                 </>
               ) : (
@@ -438,6 +439,19 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                         <p className={`mt-0.5 text-xs font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>
                           {status.label}
                         </p>
+                      )}
+                      {b.amenities && b.amenities.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {sortAmenities(b.amenities).map((a) => (
+                            <span
+                              key={a}
+                              className="inline-flex items-center gap-0.5 rounded bg-mist px-1.5 py-0.5 text-[11px] font-medium text-steel"
+                            >
+                              <span aria-hidden>{AMENITY_ICONS[a] ?? "•"}</span>
+                              {amenityLabel(a)}
+                            </span>
+                          ))}
+                        </div>
                       )}
                       {hasBadges && (
                         <div className="mt-1 flex flex-wrap items-center gap-1.5">

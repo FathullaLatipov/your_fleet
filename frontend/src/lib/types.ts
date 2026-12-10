@@ -65,6 +65,8 @@ export interface BusinessListItem {
   google_primary_type: string | null;
   has_google_photo: boolean;
   views_count: number;
+  is_truck_stop: boolean;
+  amenities: string[] | null;
   distance_miles: number | null;
 }
 
@@ -124,6 +126,8 @@ export interface BusinessDetail {
   google_primary_type: string | null;
   has_google_photo: boolean;
   views_count: number;
+  is_truck_stop: boolean;
+  amenities: string[] | null;
   is_claimed: boolean;
   is_verified: boolean;
   services: BusinessService[];

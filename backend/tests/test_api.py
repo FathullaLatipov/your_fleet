@@ -417,16 +417,29 @@ class TestUniversalSearch:
     def test_biz_type_filters_dealers_and_truck_stops(self, client, db):
         make_business(db, "Big Rig Dealer", google_primary_type="Truck dealer")
         make_business(db, "City Car Dealer", google_primary_type="Car dealer")
-        make_business(db, "Pilot Truck Stop", google_primary_type="Truck stop")
+        make_business(db, "TA Ashland", is_truck_stop=True,
+                      amenities=["truck_parking", "shower", "scales"])
+        make_business(db, "STM Tires #145", is_truck_stop=True,
+                      amenities=["tire_change", "oil_change", "roadside"])
         make_business(db, "Just A Repair Shop", google_primary_type="Truck repair shop")
 
         r = client.get("/api/search", params={"biz_type": "dealership"}).json()
         names = {i["name"] for i in r["items"]}
         assert names == {"Big Rig Dealer", "City Car Dealer"}
 
-        # Truck stops are an intentional empty placeholder (no curated data yet).
+        # Truck stops are the flagged, imported locations and carry their amenities.
         r2 = client.get("/api/search", params={"biz_type": "truck_stop"}).json()
-        assert r2["total"] == 0 and r2["items"] == []
+        names2 = {i["name"] for i in r2["items"]}
+        assert names2 == {"TA Ashland", "STM Tires #145"}
+        ta = next(i for i in r2["items"] if i["name"] == "TA Ashland")
+        assert ta["is_truck_stop"] is True
+        assert ta["amenities"] == ["truck_parking", "shower", "scales"]
+
+        # Truck stops also show under "All" (no facet) alongside ordinary shops.
+        r_all = client.get("/api/search").json()
+        assert {"TA Ashland", "STM Tires #145", "Just A Repair Shop"} <= {
+            i["name"] for i in r_all["items"]
+        }
 
         # An unknown value is rejected by the query validator (422), never silently
         # ignored.
@@ -521,3 +534,38 @@ class TestCarrierIdentity:
         assert updated["mc_number"] == "999000"
         assert updated["dot_number"] is None
         assert updated["carrier_name"] == "VKL TRUCKING INC"
+
+
+class TestTruckStopData:
+    """The shipped truck-stop import file must stay valid for `seed-truck-stops`."""
+
+    ALLOWED_AMENITIES = {
+        "truck_parking", "overnight", "shower", "scales", "restaurant", "atm",
+        "pet_area", "laundry", "maintenance", "roadside", "tire_change",
+        "oil_change", "wifi",
+    }
+
+    def _records(self):
+        import json
+        from pathlib import Path
+
+        import app.cli as cli
+        path = Path(cli.__file__).parent / "data" / "truck_stops.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def test_data_file_is_valid(self):
+        recs = self._records()
+        assert len(recs) > 600  # 365 TA/Petro + ~348 STM Tires
+        cats = {c.value for c in BusinessCategory}
+        for r in recs:
+            assert r["name"] and isinstance(r["name"], str)
+            assert r["category"] in cats
+            assert r["state"] and len(r["state"]) == 2
+            assert -90 <= r["lat"] <= 90 and -180 <= r["lng"] <= 180
+            assert set(r["amenities"]) <= self.ALLOWED_AMENITIES
+
+    def test_stm_tires_have_the_three_requested_amenities(self):
+        stm = [r for r in self._records() if r["name"].startswith("STM Tires")]
+        assert stm, "expected STM Tires locations in the feed"
+        for r in stm:
+            assert set(r["amenities"]) == {"tire_change", "oil_change", "roadside"}
