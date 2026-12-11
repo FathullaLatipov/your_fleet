@@ -542,7 +542,7 @@ class TestTruckStopData:
     ALLOWED_AMENITIES = {
         "truck_parking", "overnight", "shower", "scales", "restaurant", "atm",
         "pet_area", "laundry", "maintenance", "roadside", "tire_change",
-        "oil_change", "wifi",
+        "oil_change", "wifi", "pm_service", "roadside_service", "tire_service",
     }
 
     def _records(self):
@@ -551,6 +551,14 @@ class TestTruckStopData:
 
         import app.cli as cli
         path = Path(cli.__file__).parent / "data" / "truck_stops.json"
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    def _loves_records(self):
+        import json
+        from pathlib import Path
+
+        import app.cli as cli
+        path = Path(cli.__file__).parent / "data" / "loves_stops.json"
         return json.loads(path.read_text(encoding="utf-8"))
 
     def test_data_file_is_valid(self):
@@ -569,3 +577,15 @@ class TestTruckStopData:
         assert stm, "expected STM Tires locations in the feed"
         for r in stm:
             assert set(r["amenities"]) == {"tire_change", "oil_change", "roadside"}
+
+    def test_loves_file_is_valid(self):
+        recs = self._loves_records()
+        assert len(recs) > 600  # ~623 travel stops + ~53 Speedco
+        cats = {c.value for c in BusinessCategory}
+        for r in recs:
+            assert r["name"] and r["name"].startswith("Love's")
+            assert r["category"] in cats
+            assert r["state"] and len(r["state"]) == 2
+            assert -90 <= r["lat"] <= 90 and -180 <= r["lng"] <= 180
+            # every Love's/Speedco location carries exactly the three services
+            assert set(r["amenities"]) == {"pm_service", "roadside_service", "tire_service"}

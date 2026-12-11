@@ -379,10 +379,11 @@ def cmd_make_superadmin(args: argparse.Namespace) -> int:
 
 
 def cmd_seed_truck_stops(args: argparse.Namespace) -> int:
-    """Load imported truck stops (TA/Petro + STM Tires) into the businesses table.
+    """Load imported truck stops (TA/Petro + STM Tires + Love's/Speedco) into
+    the businesses table.
 
     Idempotent: removes previously-imported, unclaimed truck stops and reloads
-    from app/data/truck_stops.json, so re-running refreshes the dataset.
+    from app/data/*.json, so re-running refreshes the dataset.
     """
     import json
     from pathlib import Path
@@ -392,8 +393,12 @@ def cmd_seed_truck_stops(args: argparse.Namespace) -> int:
     from app.importer.normalize import normalize_name
     from app.models import Business, BusinessCategory
 
-    data_path = Path(__file__).parent / "data" / "truck_stops.json"
-    records = json.loads(data_path.read_text(encoding="utf-8"))
+    data_dir = Path(__file__).parent / "data"
+    records = []
+    for fname in ("truck_stops.json", "loves_stops.json"):
+        fpath = data_dir / fname
+        if fpath.exists():
+            records.extend(json.loads(fpath.read_text(encoding="utf-8")))
 
     with SessionLocal() as db:
         removed = db.execute(

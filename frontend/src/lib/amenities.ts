@@ -16,6 +16,9 @@ export const AMENITY_LABELS: Record<string, string> = {
   tire_change: "Tire Change",
   oil_change: "Oil Change",
   wifi: "WiFi",
+  pm_service: "PM Service",
+  roadside_service: "Roadside Service",
+  tire_service: "Tire Service",
 };
 
 export const AMENITY_ICONS: Record<string, string> = {
@@ -32,6 +35,9 @@ export const AMENITY_ICONS: Record<string, string> = {
   tire_change: "🛞",
   oil_change: "🛢️",
   wifi: "📶",
+  pm_service: "🛠️",
+  roadside_service: "🚨",
+  tire_service: "🛞",
 };
 
 const AMENITY_ORDER = Object.keys(AMENITY_LABELS);
