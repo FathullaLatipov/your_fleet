@@ -57,7 +57,8 @@ def _notify_telegram(wo: WorkOrder, quotes: list[WorkOrderQuote],
         pass
 
 
-def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None) -> QuoteRunSummary:
+def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
+                    notify: bool = True) -> QuoteRunSummary:
     settings = get_settings()
     wo = db.get(WorkOrder, wo_id)
     if wo is None:
@@ -139,7 +140,8 @@ def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None) -> Quot
         _sys_event(db, wo, note=note)
 
     db.commit()
-    _notify_telegram(wo, quotes, no_answer)
+    if notify:  # Telegram-initiated runs post via the live client themselves
+        _notify_telegram(wo, quotes, no_answer)
     return QuoteRunSummary(
         called=len(candidates), answered=answered, quotes=len(quotes),
         no_quotes=len(quotes) == 0, unresolved_location=False,

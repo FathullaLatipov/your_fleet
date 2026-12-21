@@ -307,6 +307,10 @@ def handle_update(db: Session, states: dict, update: dict, client: TelegramClien
         elif data in ("req:move:yes", "req:move:no"):
             _advance_request(db, states, chat_id, sender_id, client,
                              text="yes" if data.endswith("yes") else "no")
+        elif data.startswith("wo:getquotes:"):
+            _cb_get_quotes(db, chat_id, data.split(":", 2)[2], client)
+        elif data.startswith("wo:accept:"):
+            _cb_accept_quote(db, chat_id, data.split(":", 2)[2], client)
         return
 
     msg = update.get("message")
@@ -606,8 +610,13 @@ def _finish_request(db: Session, states: dict, key, chat_id: int,
         tags.append("not drivable → <b>towing</b>")
     if tags:
         lines.append(" · ".join(tags))
-    lines.append("We're finding a shop — I'll post the shop name, address and phone here once it's booked.")
-    client.send_message(chat_id, "\n".join(lines))
+    if get_settings().shop_call_enabled:
+        lines.append("Tap below and I'll call nearby shops for instant price + ETA quotes.")
+        client.send_inline(chat_id, "\n".join(lines), [[
+            {"text": "🔎 Find shops (AI quotes)", "callback_data": f"wo:getquotes:{wo.id}"}]])
+    else:
+        lines.append("We're finding a shop — I'll post the shop name, address and phone here once it's booked.")
+        client.send_message(chat_id, "\n".join(lines))
 
 
 def _save_request_photos(db: Session, wo, file_ids: list[str],
@@ -658,6 +667,112 @@ def notify_tg_shop_assigned(chat_id, wo_number, shop_name, business_id=None) -> 
                         parts.append(f"📞 {html.escape(biz.phone)}")
         make_client().send_message(int(chat_id), "\n".join(parts))
     except Exception:
+        pass
+
+
+def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
+                   client: TelegramClient) -> None:
+    """Driver tapped "Find shops (AI quotes)": run the AI shop-calling for this
+    work order and post the ranked shortlist (or the manual-call numbers) back to
+    the chat via the live client. Gated by the feature flag; a stale button in a
+    foreign chat is ignored."""
+    if not get_settings().shop_call_enabled:
+        return
+    from app.models import WorkOrder, WorkOrderQuote
+    from app.services.shop_calling.orchestrator import run_quote_calls
+    try:
+        wo = db.get(WorkOrder, uuid.UUID(wo_id_str))
+    except (ValueError, TypeError):
+        return
+    if wo is None or wo.tg_chat_id != chat_id:
+        return
+    summary = run_quote_calls(db, wo.id, notify=False)
+    if summary.unresolved_location:
+        client.send_message(chat_id,
+                            "I couldn't pin the truck's location yet — share a pin or an address.")
+        return
+    quotes: list = []
+    if not summary.no_quotes:
+        quotes = list(db.execute(
+            select(WorkOrderQuote).where(WorkOrderQuote.work_order_id == wo.id)
+        ).scalars().all())
+        quotes.sort(key=lambda q: (q.rank is None, q.rank or 0, q.created_at))
+    notify_tg_quotes_ready(wo, quotes, summary.candidates_without_answer, client=client)
+
+
+def _cb_accept_quote(db: Session, chat_id: int, quote_id_str: str,
+                     client: TelegramClient) -> None:
+    """Driver tapped a "Book" button: commit that quote (accept + decline others +
+    approve) and confirm. The work order is derived from the quote, so the callback
+    carries only the quote id (two UUIDs would exceed Telegram's 64-byte limit)."""
+    if not get_settings().shop_call_enabled:
+        return
+    from app.api.work_orders import commit_driver_quote
+    from app.models import WorkOrder, WorkOrderQuote, WorkOrderStatus
+    try:
+        quote = db.get(WorkOrderQuote, uuid.UUID(quote_id_str))
+    except (ValueError, TypeError):
+        return
+    if quote is None:
+        return
+    wo = db.get(WorkOrder, quote.work_order_id)
+    if wo is None or wo.tg_chat_id != chat_id:
+        return
+    if wo.status != WorkOrderStatus.QUOTE_RECEIVED:
+        client.send_message(chat_id,
+                            f"WO-{wo.wo_number} is already {wo.status.value.replace('_', ' ')}.")
+        return
+    commit_driver_quote(db, wo, quote, actor=None)
+    db.commit()
+    parts = [f"✅ <b>Booked for WO-{wo.wo_number}</b>"]
+    if wo.shop_name:
+        parts.append(f"🏪 {html.escape(wo.shop_name)}")
+    if quote.price_cents is not None:
+        parts.append(f"💲 ${quote.price_cents / 100:,.2f}")
+    if quote.eta_minutes is not None:
+        parts.append(f"⏱ ETA {quote.eta_minutes} min")
+    elif quote.eta:
+        parts.append(f"⏱ {html.escape(quote.eta)}")
+    parts.append("Dispatch has been notified.")
+    client.send_message(chat_id, "\n".join(parts))
+
+
+def notify_tg_quotes_ready(wo, quotes: list, no_answer: list | None = None,
+                           *, client: TelegramClient | None = None) -> None:
+    """Post the AI shop-calling result to the driver's Telegram chat: a ranked
+    shortlist with one "Book" button per quote, or — when no shop answered — the
+    shops' phone numbers to call manually. Best-effort; never raises. Opens its own
+    bot client when none is passed (the orchestrator's cross-surface push)."""
+    try:
+        chat_id = getattr(wo, "tg_chat_id", None)
+        if not chat_id:
+            return
+        cl = client or make_client()
+        if quotes:
+            lines = [f"🔎 <b>Quotes for WO-{wo.wo_number}</b> — tap to book:"]
+            rows = []
+            for q in quotes:
+                bits = []
+                if q.price_cents is not None:
+                    bits.append(f"${q.price_cents / 100:,.0f}")
+                if q.eta_minutes is not None:
+                    bits.append(f"ETA {q.eta_minutes} min")
+                elif q.eta:
+                    bits.append(str(q.eta))
+                if q.distance_mi is not None:
+                    bits.append(f"{q.distance_mi:g} mi")
+                detail = (" — " + " · ".join(bits)) if bits else ""
+                lines.append(f"• <b>{html.escape(q.shop_name or 'Shop')}</b>{html.escape(detail)}")
+                rows.append([{"text": f"Book {(q.shop_name or 'shop')[:28]}",
+                              "callback_data": f"wo:accept:{q.id}"}])
+            cl.send_inline(int(chat_id), "\n".join(lines), rows)
+        else:
+            lines = ["No shop picked up just yet. You can call these directly:"]
+            for n in (no_answer or []):
+                lines.append(f"• {html.escape(n['name'])} — {html.escape(n['phone'])}")
+            lines.append("Dispatch has been notified too.")
+            cl.send_message(int(chat_id), "\n".join(lines))
+    except Exception:  # noqa: BLE001 - a notify hiccup must never fail the run
         pass
 
 
