@@ -499,6 +499,23 @@ def test_second_empty_completion_falls_back_to_manual_not_expand(db, monkeypatch
     assert any("Call manually" in (e.note or "") for e in events)
 
 
+def test_on_call_settled_skips_expansion_when_order_not_looking(db, monkeypatch):
+    """Defensive gate: don't dial (cost money, ring shops) for an order that has
+    already left the shop-search stage (driver booked / approved / closed)."""
+    from app.models import WorkOrderCall, WorkOrderCallStatus, WorkOrderStatus
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Uncalled", 32.90, -96.80, BusinessCategory.TIRE, "(214) 555-0002")
+    called = _shop(db, "Called", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-0001")
+    wo = _make_wo(db, status=WorkOrderStatus.APPROVED)
+    db.add(WorkOrderCall(work_order_id=wo.id, business_id=called.id, phone=called.phone,
+                         engine="ringcentral", status=WorkOrderCallStatus.NO_ANSWER))
+    db.commit()
+    orchestrator.on_call_settled(db, wo.id, callback_base="https://api.example.com")
+    assert len(cap.calls) == 0
+
+
 # ------------------------------------------- Phase 2: progressive Telegram (Task 7)
 
 class _FakeTG:

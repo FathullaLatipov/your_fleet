@@ -272,6 +272,11 @@ def on_call_settled(db: Session, wo_id, *, callback_base: str) -> None:
     wo = db.get(WorkOrder, wo_id, with_for_update=True)
     if wo is None:
         return
+    # Defensive: only an order still actively searching may auto-dial more shops.
+    # If it has moved on (driver booked, approved, closed), never ring shops or
+    # spend money on it. (Security review: state check before costly side effect.)
+    if wo.status != WorkOrderStatus.LOOKING_FOR_SHOP:
+        return
     if outstanding_calls(db, wo_id) > 0:
         return
     quote_count = db.execute(
