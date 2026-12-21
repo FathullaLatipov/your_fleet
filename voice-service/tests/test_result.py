@@ -16,9 +16,10 @@ def _build(actions, **kw):
 
 def test_quoted_includes_breakdown_total_eta_and_costs():
     older = {"total_cents": 1, "eta_minutes": 1}
+    # record_quote nests the itemized quote under "breakdown" (SHOP_TOOLS input_schema).
     r = _build([
-        {"name": "record_quote", "input": older},
-        {"name": "record_quote", "input": QUOTE},
+        {"name": "record_quote", "input": {"breakdown": older}},
+        {"name": "record_quote", "input": {"breakdown": QUOTE}},
         {"name": "set_outcome", "input": {"outcome": "quoted"}},
         {"name": "end_call", "input": {"reason": "done"}},
     ])
@@ -33,7 +34,7 @@ def test_quoted_includes_breakdown_total_eta_and_costs():
 
 
 def test_voicemail_is_no_answer_without_breakdown():
-    r = _build([{"name": "record_quote", "input": QUOTE},
+    r = _build([{"name": "record_quote", "input": {"breakdown": QUOTE}},
                 {"name": "set_outcome", "input": {"outcome": "quoted"}}],
                voicemail=True)
     assert "status" not in r
@@ -42,7 +43,7 @@ def test_voicemail_is_no_answer_without_breakdown():
 
 
 def test_declined_has_no_breakdown():
-    r = _build([{"name": "record_quote", "input": QUOTE},
+    r = _build([{"name": "record_quote", "input": {"breakdown": QUOTE}},
                 {"name": "set_outcome", "input": {"outcome": "declined"}}])
     assert "status" not in r
     assert r["outcome"] == "declined"

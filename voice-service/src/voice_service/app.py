@@ -95,10 +95,12 @@ def create_app(
     @app.websocket("/stream")
     async def stream(ws: WebSocket) -> None:
         await ws.accept()
+        if not _authorized(ws, settings):  # the edge presents VOICE_SERVICE_TOKEN
+            await ws.close(code=1008)
+            return
         call_id = ws.query_params.get("call_id", "")
         job: Job | None = None
         phone: PhoneCall | None = None
-        finalized = False
 
         async def send(event: dict) -> None:
             await ws.send_text(json.dumps(event))
@@ -107,10 +109,12 @@ def create_app(
             while True:
                 msg = json.loads(await ws.receive_text())
                 if msg.get("event") == "start" and phone is None:
-                    job = store.jobs.get(call_id)
-                    if job is None:  # authorization: only a known in-flight call may stream
+                    # Authorize the stream: a known in-flight job, claimed atomically so a
+                    # second concurrent /stream for the same call cannot run a session too.
+                    if not store.claim(call_id):
                         await ws.close(code=1008)
                         return
+                    job = store.jobs[call_id]
                     phone = call_factory(
                         call_settings(settings, job.lang),
                         send,
@@ -126,12 +130,24 @@ def create_app(
         except WebSocketDisconnect:
             pass
         finally:
-            if phone is not None and not finalized:
-                finalized = True  # exactly one terminal result per call
-                await _finalize(settings, job, phone)
-            store.finish(call_id)  # release the worker to dial the next job
+            # Only the claiming session (it built `phone`) finalizes and releases the
+            # worker; mark_finalized gates the result POST to exactly once.
+            if phone is not None:
+                if store.mark_finalized(call_id):
+                    await _finalize(settings, job, phone)
+                store.finish(call_id)
 
     return app
+
+
+def _authorized(ws: WebSocket, settings: Settings) -> bool:
+    """The shared VOICE_SERVICE_TOKEN, from `Authorization: Bearer <token>` or `?token=`."""
+    expected = settings.voice_service_token
+    if not expected:
+        return False
+    auth = ws.headers.get("authorization", "")
+    presented = auth[7:] if auth[:7].lower() == "bearer " else ws.query_params.get("token", "")
+    return hmac.compare_digest(presented.encode(), expected.encode())
 
 
 async def _finalize(settings: Settings, job: Job, phone: PhoneCall) -> None:

@@ -37,17 +37,45 @@ class JobStore:
     # Per call: set by the WS /stream session when it finalizes, awaited by the worker so
     # one SIP device dials only one call at a time.
     done: dict[str, asyncio.Event] = field(default_factory=dict)
+    # Per call, single-shot session state. asyncio is single-threaded, so a check-then-set
+    # with no await between is atomic: claim() lets exactly one /stream run the session,
+    # claimed() lets exactly one of them POST the terminal result.
+    claimed: set[str] = field(default_factory=set)
+    finalized: set[str] = field(default_factory=set)
 
     def add(self, job: Job) -> None:
         self.jobs[job.call_id] = job
         self.done[job.call_id] = asyncio.Event()
         self.queue.put_nowait(job.call_id)
 
+    def claim(self, call_id: str) -> bool:
+        """Claim the live session for this call. True for the first claimant of a known
+        in-flight job; False for an unknown job or a second concurrent /stream."""
+        if call_id not in self.jobs or call_id in self.claimed:
+            return False
+        self.claimed.add(call_id)
+        return True
+
+    def mark_finalized(self, call_id: str) -> bool:
+        """Atomic check-and-set: True the first time, False thereafter, so exactly one
+        result posts even if two code paths reach finalize."""
+        if call_id in self.finalized:
+            return False
+        self.finalized.add(call_id)
+        return True
+
     def finish(self, call_id: str) -> None:
         """Signal that this call's session has finalized (idempotent)."""
         event = self.done.get(call_id)
         if event is not None:
             event.set()
+
+    def discard(self, call_id: str) -> None:
+        """Forget all per-call state (after the worker is done with it)."""
+        self.jobs.pop(call_id, None)
+        self.done.pop(call_id, None)
+        self.claimed.discard(call_id)
+        self.finalized.discard(call_id)
 
 
 async def process_next(store: JobStore, settings: Settings) -> None:
@@ -62,8 +90,7 @@ async def process_next(store: JobStore, settings: Settings) -> None:
         await edge_client.dial(settings.edge_dial_url, job.call_id, job.phone)
     except Exception:
         log.warning("dial failed call_id=%s", call_id)
-        store.jobs.pop(call_id, None)
-        store.done.pop(call_id, None)
+        store.discard(call_id)
         try:
             token = settings.voice_service_token
             await callback.post_result(job.callback_url, token, FAILED_RESULT)
@@ -78,8 +105,7 @@ async def process_next(store: JobStore, settings: Settings) -> None:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
             log.warning("call did not finalize in time call_id=%s", call_id)
-    store.jobs.pop(call_id, None)
-    store.done.pop(call_id, None)
+    store.discard(call_id)
 
 
 async def worker(store: JobStore, settings: Settings) -> None:

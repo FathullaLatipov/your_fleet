@@ -25,22 +25,25 @@ def build_result(actions: list[dict], transcript: list[dict], report: dict,
         return {"outcome": "no_answer", **result}
 
     set_outcome = _last(actions, "set_outcome") or {}
-    quote = _last(actions, "record_quote")
+    # record_quote nests the itemized quote under "breakdown" (SHOP_TOOLS input_schema);
+    # unwrap it so total_cents et al. are read off the quote itself, not the wrapper.
+    raw_quote = _last(actions, "record_quote")
+    breakdown = (raw_quote.get("breakdown") if raw_quote else None) or {}
     outcome = set_outcome.get("outcome")
     if outcome not in _OUTCOMES or outcome == "no_answer":
-        outcome = "quoted" if quote else "no_quote"
-    if outcome == "quoted" and not quote:
+        outcome = "quoted" if breakdown else "no_quote"
+    if outcome == "quoted" and not breakdown:
         outcome = "no_quote"
 
     out = {"outcome": outcome, **result}
     if outcome == "quoted":
-        out["breakdown"] = quote
-        if quote.get("total_cents") is not None:
-            out["total_cents"] = quote["total_cents"]
-        if quote.get("eta_minutes") is not None:
-            out["eta_minutes"] = quote["eta_minutes"]
-        if isinstance(quote.get("earliest_service"), str) and quote["earliest_service"]:
-            out["eta_text"] = quote["earliest_service"]
+        out["breakdown"] = breakdown
+        if breakdown.get("total_cents") is not None:
+            out["total_cents"] = breakdown["total_cents"]
+        if breakdown.get("eta_minutes") is not None:
+            out["eta_minutes"] = breakdown["eta_minutes"]
+        if isinstance(breakdown.get("earliest_service"), str) and breakdown["earliest_service"]:
+            out["eta_text"] = breakdown["earliest_service"]
     if set_outcome.get("note"):
         out["note"] = set_outcome["note"]
     return out
