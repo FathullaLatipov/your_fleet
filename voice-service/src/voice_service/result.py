@@ -1,7 +1,8 @@
 """Map a finished call into the backend's shop-call result body (pure, no I/O)."""
 from __future__ import annotations
 
-_OUTCOMES = {"quoted", "no_quote", "declined", "callback_requested", "wrong_number", "no_answer"}
+_OUTCOMES = {"quoted", "no_quote", "declined", "callback_requested", "wrong_number", "no_answer",
+             "busy", "failed"}
 
 
 def _last(actions: list[dict], name: str) -> dict | None:
@@ -21,7 +22,7 @@ def build_result(actions: list[dict], transcript: list[dict], report: dict,
     result: dict = {"transcript": transcript, "costs": costs}
 
     if voicemail or not answered:
-        return {"status": "no_answer", "outcome": "no_answer", **result}
+        return {"outcome": "no_answer", **result}
 
     set_outcome = _last(actions, "set_outcome") or {}
     quote = _last(actions, "record_quote")
@@ -31,13 +32,15 @@ def build_result(actions: list[dict], transcript: list[dict], report: dict,
     if outcome == "quoted" and not quote:
         outcome = "no_quote"
 
-    out = {"status": "completed", "outcome": outcome, **result}
+    out = {"outcome": outcome, **result}
     if outcome == "quoted":
         out["breakdown"] = quote
         if quote.get("total_cents") is not None:
             out["total_cents"] = quote["total_cents"]
         if quote.get("eta_minutes") is not None:
             out["eta_minutes"] = quote["eta_minutes"]
+        if isinstance(quote.get("earliest_service"), str) and quote["earliest_service"]:
+            out["eta_text"] = quote["earliest_service"]
     if set_outcome.get("note"):
         out["note"] = set_outcome["note"]
     return out
