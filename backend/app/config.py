@@ -56,8 +56,9 @@ class Settings(BaseSettings):
     shop_call_timezone: str = "America/Chicago"
     shop_call_max_call_s: int = 180
     # Public base URL of THIS API, so the voice-service knows where to POST call
-    # results. The web path falls back to the request's own base URL when unset;
-    # the Telegram-bot process has no request, so it needs this set in prod.
+    # results. Required for the ringcentral engine: both the web and Telegram
+    # paths fail closed (web → 503, Telegram → "not configured" notice) when
+    # unset, rather than trusting a request Host header (SSRF / token-exfil).
     public_api_base: str = ""
 
     @property
