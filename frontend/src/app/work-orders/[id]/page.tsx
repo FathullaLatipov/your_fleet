@@ -8,7 +8,7 @@ import { AiTriagePanel } from "@/components/AiTriagePanel";
 import { AppShell } from "@/components/AppShell";
 import { CallButton } from "@/components/CallButton";
 import { Loader } from "@/components/Loader";
-import { api } from "@/lib/api";
+import { api, driverAcceptQuote, getQuotes, listQuotes } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { fmtUsd } from "@/lib/types";
 import {
@@ -223,6 +223,114 @@ function Stepper({ status }: { status: WorkOrder["status"] }) {
   );
 }
 
+/* AI shop-calling: the driver asks our bot to call nearby shops, then picks
+   from the ranked shortlist (price · ETA · distance). Flag-gated — the whole
+   block is rendered only when wo.shop_call_enabled, and the endpoints 404 if
+   the flag is off, so a stale client can't drive them. */
+function ShopCallPanel({ wo, onUpdate }: { wo: WorkOrder; onUpdate: (w: WorkOrder) => void }) {
+  const woId = wo.id;
+  const callType = wo.call_type === "roadside" ? "roadside" : "scheduled";
+  const [quotes, setQuotes] = useState<WoQuote[]>([]);
+  const [busy, setBusy] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+
+  const refresh = useCallback(async () => {
+    try {
+      const r = await listQuotes(woId);
+      setQuotes(r.quotes.filter((q) => q.rank != null));
+    } catch {
+      /* flag off, or no quotes yet — leave the list empty */
+    }
+  }, [woId]);
+
+  useEffect(() => { void refresh(); }, [refresh]);
+
+  async function getAi() {
+    setBusy("get"); setErr(null);
+    try {
+      onUpdate(await getQuotes(woId, callType));
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Couldn't reach shops just now.");
+    } finally { setBusy(""); }
+  }
+
+  async function accept(q: WoQuote) {
+    setBusy(`acc:${q.id}`); setErr(null);
+    try {
+      onUpdate(await driverAcceptQuote(woId, q.id));
+      await refresh();
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Couldn't book this shop.");
+    } finally { setBusy(""); }
+  }
+
+  const ranked = [...quotes].sort((a, b) => (a.rank ?? 99) - (b.rank ?? 99));
+  const canGet = wo.status === "open" || wo.status === "looking_for_shop";
+  const canAccept = wo.status === "looking_for_shop" || wo.status === "quote_received";
+
+  return (
+    <section className="card mt-4 p-5">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="font-bold">🔎 AI shop calling</h3>
+        <span className="rounded-full bg-pine-wash px-2 py-0.5 text-xs font-semibold text-pine">Beta</span>
+      </div>
+      <p className="mt-0.5 text-sm text-steel">
+        We call nearby shops, ask price &amp; ETA, and rank the best options for you to pick.
+      </p>
+
+      {ranked.length === 0 && canGet && (
+        <button className="btn mt-3 !py-2 text-sm" disabled={busy !== ""} onClick={() => void getAi()}>
+          {busy === "get" ? "Calling shops…" : "Get AI quotes"}
+        </button>
+      )}
+      {ranked.length === 0 && !canGet && (
+        <p className="mt-3 text-sm text-faint">No AI quotes on this order.</p>
+      )}
+
+      {ranked.length > 0 && (
+        <div className="mt-3 space-y-2.5">
+          {ranked.map((q) => (
+            <div key={q.id}
+                 className={`rounded-lg border p-3.5 ${
+                   q.status === "accepted" ? "border-pine/50 bg-pine-wash/60"
+                   : q.status === "declined" ? "border-line bg-mist/50 opacity-60"
+                   : "border-line"
+                 }`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="font-semibold">
+                    {q.rank != null && (
+                      <span className="mr-1.5 rounded bg-charcoal px-1.5 py-0.5 text-xs font-bold text-white">#{q.rank}</span>
+                    )}
+                    {q.shop_name}
+                    {q.status === "accepted" && (
+                      <span className="ml-2 rounded bg-pine px-1.5 py-0.5 text-xs font-semibold text-white">Booked</span>
+                    )}
+                  </p>
+                  <p className="mt-0.5 text-sm text-steel">
+                    {q.price_cents != null ? <span className="font-semibold text-ink">{fmtUsd(q.price_cents)}</span> : "No price"}
+                    {q.eta_minutes != null ? <span> · ETA {q.eta_minutes} min</span> : q.eta ? <span> · {q.eta}</span> : null}
+                    {q.distance_mi != null && <span> · {q.distance_mi} mi</span>}
+                  </p>
+                  {q.note && <p className="mt-1 text-sm text-steel">{q.note}</p>}
+                  {q.shop_phone && <div className="mt-1.5"><CallButton phone={q.shop_phone} label="Call shop" compact /></div>}
+                </div>
+                {canAccept && q.status === "pending" && (
+                  <button className="btn !py-1.5 !px-3 text-xs" disabled={busy !== ""} onClick={() => void accept(q)}>
+                    {busy === `acc:${q.id}` ? "…" : "Accept"}
+                  </button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {err && <p className="mt-2 text-sm font-medium text-danger">{err}</p>}
+    </section>
+  );
+}
+
 /* ------------------------------------------------------------- page */
 
 function WorkOrderInner() {
@@ -378,6 +486,8 @@ function WorkOrderInner() {
   const proofs = (wo.attachments ?? []).filter((a) => a.kind === "payment_proof");
   const photos = (wo.attachments ?? []).filter((a) => a.kind === "photo");
   const acceptedQuote = (wo.quotes ?? []).find((q) => q.id === wo.accepted_quote_id) ?? null;
+  // AI-ranked quotes render in the ShopCallPanel; keep only hand-recorded ones here.
+  const manualQuotes = (wo.quotes ?? []).filter((q) => !(wo.shop_call_enabled && q.rank != null));
 
   const quoteRow = (q: WoQuote) => (
     <div key={q.id}
@@ -760,11 +870,14 @@ function WorkOrderInner() {
         {actionError && <p className="mt-3 text-sm font-medium text-danger">{actionError}</p>}
       </section>
 
-      {/* Quotes (kept visible after the quote stage too) */}
-      {(wo.quotes ?? []).length > 0 && (
+      {/* AI shop-calling (flag-gated; disappears entirely when the flag is off) */}
+      {wo.shop_call_enabled && <ShopCallPanel wo={wo} onUpdate={setWo} />}
+
+      {/* Quotes recorded by hand (AI-ranked quotes live in the panel above). */}
+      {manualQuotes.length > 0 && (
         <section className="card mt-4 p-5">
           <h3 className="font-bold">Quotes</h3>
-          <div className="mt-3 space-y-2.5">{(wo.quotes ?? []).map(quoteRow)}</div>
+          <div className="mt-3 space-y-2.5">{manualQuotes.map(quoteRow)}</div>
         </section>
       )}
 

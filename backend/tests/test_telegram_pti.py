@@ -325,3 +325,162 @@ class TestServiceRequest:
     def test_notify_without_token_is_safe(self):
         from app.services.telegram import notify_tg_shop_assigned
         notify_tg_shop_assigned(123, 5, "Santos Repair")  # no token -> no-op, no raise
+
+
+# -------------------------------------------------- Task 7: AI shop-calling via TG
+from tests.test_shop_calling import (  # noqa: E402
+    _AllAnswer, _AllNoAnswer, _enable, _shop, _LAT, _LNG,
+)
+from app.models import BusinessCategory  # noqa: E402
+
+
+def _wo_tg(db, owner_id, chat_id, status=None):
+    from app.models import Vehicle, WorkOrder, WorkOrderServiceType, WorkOrderStatus
+    v = Vehicle(owner_user_id=owner_id, unit_number="TG1")
+    db.add(v); db.flush()
+    wo = WorkOrder(owner_user_id=owner_id, wo_number=77, vehicle_id=v.id,
+                   service_type=WorkOrderServiceType.REPAIR, description="left steer flat",
+                   location_text="Dallas, TX", location_lat=_LAT, location_lng=_LNG,
+                   status=status or WorkOrderStatus.LOOKING_FOR_SHOP, tg_chat_id=chat_id)
+    db.add(wo); db.commit()
+    return wo
+
+
+class TestShopCallTelegram:
+    def test_getquotes_callback_posts_shortlist(self, client, db, monkeypatch):
+        from app.models import WorkOrderQuote
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq1@example.com")
+        db.add(TelegramLink(chat_id=8001, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9001")
+        _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-9002")
+        wo = _wo_tg(db, u.id, 8001)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8001, f"wo:getquotes:{wo.id}"), fc)
+        accept_btns = [d for _, d in fc.buttons if d.startswith("wo:accept:")]
+        assert len(accept_btns) == 2  # one book button per quote
+        assert all(len(d.encode()) <= 64 for d in accept_btns)  # Telegram limit
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 2
+
+    def test_accept_callback_commits(self, client, db, monkeypatch):
+        from app.models import QuoteStatus, WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq2@example.com")
+        db.add(TelegramLink(chat_id=8002, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9101")
+        wo = _wo_tg(db, u.id, 8002)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8002, f"wo:getquotes:{wo.id}"), fc)
+        q = db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).first()
+        assert q is not None
+        tg.handle_update(db, states, _cb(2, 8002, f"wo:accept:{q.id}"), fc)
+        db.refresh(wo); db.refresh(q)
+        assert q.status == QuoteStatus.ACCEPTED
+        assert wo.status == WorkOrderStatus.APPROVED
+        assert wo.business_id == q.business_id
+        assert any("WO-77" in t for _, t in fc.sent)  # booking confirmation
+
+    def test_accept_rejects_foreign_chat(self, client, db, monkeypatch):
+        from app.models import WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq6@example.com")
+        db.add(TelegramLink(chat_id=8006, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9601")
+        wo = _wo_tg(db, u.id, 8006)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8006, f"wo:getquotes:{wo.id}"), fc)
+        q = db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).first()
+        # a different chat taps the accept button -> ignored
+        tg.handle_update(db, states, _cb(2, 9999, f"wo:accept:{q.id}"), fc)
+        db.refresh(wo)
+        assert wo.status == WorkOrderStatus.QUOTE_RECEIVED  # untouched
+
+    def test_getquotes_on_open_wo_transitions_to_quote_received(self, client, db, monkeypatch):
+        # A Telegram-created WO starts OPEN; getquotes must move it through
+        # looking_for_shop so the first quote lands it on quote_received.
+        from app.models import WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq7@example.com")
+        db.add(TelegramLink(chat_id=8007, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9701")
+        wo = _wo_tg(db, u.id, 8007, status=WorkOrderStatus.OPEN)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8007, f"wo:getquotes:{wo.id}"), fc)
+        db.refresh(wo)
+        assert wo.status == WorkOrderStatus.QUOTE_RECEIVED
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
+
+    def test_getquotes_ignored_on_terminal_status(self, client, db, monkeypatch):
+        from app.models import WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq8@example.com")
+        db.add(TelegramLink(chat_id=8008, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9801")
+        wo = _wo_tg(db, u.id, 8008, status=WorkOrderStatus.APPROVED)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8008, f"wo:getquotes:{wo.id}"), fc)
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0  # no dialing
+
+    def test_action_rejected_when_chat_relinked_to_other_carrier(self, client, db, monkeypatch):
+        # The chat that created the WO was later relinked to a different carrier;
+        # it must no longer act on the first carrier's order.
+        from app.models import WorkOrderQuote
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u1, _ = fleet_user(client, db, "tgq9a@example.com")
+        u2, _ = fleet_user(client, db, "tgq9b@example.com")
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9901")
+        wo = _wo_tg(db, u1.id, 8009)  # owned by carrier 1
+        db.add(TelegramLink(chat_id=8009, owner_user_id=u2.id, driver_name="Rick")); db.commit()  # now carrier 2
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8009, f"wo:getquotes:{wo.id}"), fc)
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0  # blocked
+
+    def test_getquotes_no_answer_posts_numbers(self, client, db, monkeypatch):
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllNoAnswer())
+        u, _ = fleet_user(client, db, "tgq3@example.com")
+        db.add(TelegramLink(chat_id=8003, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9201")
+        wo = _wo_tg(db, u.id, 8003)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8003, f"wo:getquotes:{wo.id}"), fc)
+        assert any("(214) 555-9201" in t for _, t in fc.sent)  # manual-call number
+        assert not any(d.startswith("wo:accept:") for _, d in fc.buttons)
+
+    def test_finish_request_adds_button_when_enabled(self, client, db, monkeypatch):
+        from app.services import gemini
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        _enable(monkeypatch)
+        u, h = fleet_user(client, db, "tgq4@example.com")
+        add_vehicle(client, h, unit="404")
+        db.add(TelegramLink(chat_id=8004, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 8004, "/request truck 404 brakes grinding"), fc)
+        tg.handle_update(db, states, _cb(2, 8004, "req:move:yes"), fc)
+        tg.handle_update(db, states, _msg(3, 8004, "Reno, NV"), fc)
+        assert any(d.startswith("wo:getquotes:") for _, d in fc.buttons)
+
+    def test_finish_request_no_button_when_flag_off(self, client, db, monkeypatch):
+        from app.services import gemini
+        monkeypatch.setattr(gemini, "is_configured", lambda: False)
+        u, h = fleet_user(client, db, "tgq5@example.com")  # flag stays off (default)
+        add_vehicle(client, h, unit="505")
+        db.add(TelegramLink(chat_id=8005, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _msg(1, 8005, "/request truck 505 brakes grinding"), fc)
+        tg.handle_update(db, states, _cb(2, 8005, "req:move:yes"), fc)
+        tg.handle_update(db, states, _msg(3, 8005, "Reno, NV"), fc)
+        assert not any(d.startswith("wo:getquotes:") for _, d in fc.buttons)

@@ -31,6 +31,32 @@ export function setToken(t: string | null) {
   }
 }
 
+/* ---- AI shop-calling (driver gets quotes, picks one) ---------------------
+   All three are flag-gated server-side: when shop_call_enabled is false the
+   endpoints 404, so the UI only calls them when wo.shop_call_enabled is true. */
+
+import type { WorkOrder, WoQuote } from "@/lib/workOrders";
+
+export function getQuotes(woId: string, callType: "scheduled" | "roadside") {
+  return api<WorkOrder>(`/api/fleet/work-orders/${woId}/get-quotes`, {
+    method: "POST",
+    body: { call_type: callType },
+  });
+}
+
+export function listQuotes(woId: string) {
+  return api<{ work_order_id: string; status: string; quotes: WoQuote[] }>(
+    `/api/fleet/work-orders/${woId}/quotes`,
+  );
+}
+
+export function driverAcceptQuote(woId: string, quoteId: string) {
+  return api<WorkOrder>(
+    `/api/fleet/work-orders/${woId}/driver-accept/${quoteId}`,
+    { method: "POST" },
+  );
+}
+
 export async function api<T>(
   path: string,
   opts: { method?: string; body?: unknown; params?: Record<string, string | number | boolean | undefined> } = {},

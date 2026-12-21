@@ -7,6 +7,9 @@ export interface WoQuote {
   shop_phone: string | null;
   price_cents: number | null;
   eta: string | null;
+  eta_minutes?: number | null;
+  distance_mi?: number | null;
+  rank?: number | null;
   note: string | null;
   status: "pending" | "accepted" | "declined";
   created_at: string;
@@ -67,6 +70,7 @@ export interface WorkOrder {
   updated_at: string;
   quote_count: number;
   accepted_quote_id: string | null;
+  shop_call_enabled: boolean;
   unit_number: string | null;
   trailer_unit: string | null;
   quotes?: WoQuote[];

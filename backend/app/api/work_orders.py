@@ -21,6 +21,8 @@ from sqlalchemy.orm import Session
 from app.api.fleet import fleet_user
 from app.config import get_settings
 from app.db import get_db
+from app.services.shop_calling.discovery import ensure_location
+from app.services.shop_calling.orchestrator import run_quote_calls
 from app.models import (
     Business,
     ExpenseCategory,
@@ -155,6 +157,9 @@ def _quote_out(db: Session, q: WorkOrderQuote) -> dict:
         "shop_phone": _biz_phone(db, q.business_id),
         "price_cents": q.price_cents,
         "eta": q.eta,
+        "eta_minutes": q.eta_minutes,
+        "distance_mi": q.distance_mi,
+        "rank": q.rank,
         "note": q.note,
         "status": q.status.value,
         "created_at": _iso(q.created_at),
@@ -201,6 +206,7 @@ def _wo_out(db: Session, wo: WorkOrder, detail: bool = False) -> dict:
         "accepted_quote_id": next(
             (str(q.id) for q in quotes if q.status == QuoteStatus.ACCEPTED), None
         ),
+        "shop_call_enabled": get_settings().shop_call_enabled,
         **_unit_label(db, wo),
     }
     if detail:
@@ -546,6 +552,93 @@ def reject(wo_id: uuid.UUID, body: NoteIn | None = None,
     note = "Rejected" + (f": {body.note.strip()}" if body and body.note else "")
     _transition(db, wo, user, WorkOrderStatus.LOOKING_FOR_SHOP, note=note)
     db.commit()
+    return _wo_out(db, wo, detail=True)
+
+
+# -------------------------------------------- driver AI shop-calling (flag-gated)
+
+def _require_shop_calls_enabled() -> None:
+    """404 when the feature flag is off — the whole feature disappears."""
+    if not get_settings().shop_call_enabled:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
+
+
+def commit_driver_quote(db: Session, wo: WorkOrder, quote: WorkOrderQuote,
+                        actor: User | None = None) -> None:
+    """One-action commit: the chosen quote is ACCEPTED, the others DECLINED, the
+    shop is assigned, and the order moves to approved. Shared by the web endpoint
+    and the Telegram accept button. The caller commits."""
+    for other in db.execute(
+        select(WorkOrderQuote).where(WorkOrderQuote.work_order_id == wo.id)
+    ).scalars():
+        other.status = QuoteStatus.DECLINED if other.id != quote.id else QuoteStatus.ACCEPTED
+    wo.business_id = quote.business_id
+    wo.shop_name = quote.shop_name
+    note = f"Driver chose {quote.shop_name}" + (
+        f" - ${quote.price_cents / 100:,.2f}" if quote.price_cents is not None else "")
+    _event(db, wo, actor, note=note, from_status=wo.status,
+           to_status=WorkOrderStatus.APPROVED) if actor else db.add(WorkOrderEvent(
+        work_order_id=wo.id, actor_id=None, from_status=wo.status.value,
+        to_status=WorkOrderStatus.APPROVED.value, note=note))
+    wo.status = WorkOrderStatus.APPROVED
+
+
+class GetQuotesIn(BaseModel):
+    call_type: str = Field(default="roadside", pattern="^(scheduled|roadside)$")
+
+
+@router.post("/{wo_id}/get-quotes")
+def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn,
+               _flag: None = Depends(_require_shop_calls_enabled),
+               user: User = Depends(fleet_user), db: Session = Depends(get_db)):
+    """Start AI shop-calling: find nearby shops, call them, collect ranked quotes.
+    Runs the mock engine inline (fast); the real engine will use the worker."""
+    wo = _own_wo(db, user, wo_id)
+    _require_status(wo, WorkOrderStatus.OPEN, WorkOrderStatus.LOOKING_FOR_SHOP)
+    wo.call_type = body.call_type
+    if not ensure_location(db, wo):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Add the truck's location before getting quotes")
+    if wo.status == WorkOrderStatus.OPEN:
+        _transition(db, wo, user, WorkOrderStatus.LOOKING_FOR_SHOP,
+                    note="Finding shops (AI quotes)")
+    db.commit()
+    summary = run_quote_calls(db, wo.id)
+    if summary.unresolved_location:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Add the truck's location before getting quotes")
+    return _wo_out(db, wo, detail=True)
+
+
+@router.get("/{wo_id}/quotes")
+def list_quotes(wo_id: uuid.UUID, _flag: None = Depends(_require_shop_calls_enabled),
+                user: User = Depends(fleet_user), db: Session = Depends(get_db)):
+    """The ranked shortlist for the driver (best rank first, unranked last)."""
+    wo = _own_wo(db, user, wo_id)
+    quotes = db.execute(
+        select(WorkOrderQuote).where(WorkOrderQuote.work_order_id == wo.id)
+    ).scalars().all()
+    quotes.sort(key=lambda q: (q.rank is None, q.rank or 0, q.created_at))
+    return {"work_order_id": str(wo.id), "status": wo.status.value,
+            "quotes": [_quote_out(db, q) for q in quotes]}
+
+
+@router.post("/{wo_id}/driver-accept/{quote_id}")
+def driver_accept(wo_id: uuid.UUID, quote_id: uuid.UUID,
+                  _flag: None = Depends(_require_shop_calls_enabled),
+                  user: User = Depends(fleet_user), db: Session = Depends(get_db)):
+    """Driver commits to one quote: accept + decline others + approve, in one call."""
+    wo = _own_wo(db, user, wo_id)
+    quote = _own_quote(db, wo, quote_id)  # 404 before the status check, for a foreign quote
+    _require_status(wo, WorkOrderStatus.QUOTE_RECEIVED)
+    commit_driver_quote(db, wo, quote, actor=user)
+    db.commit()
+    if wo.tg_chat_id:
+        try:
+            from app.services.telegram import notify_tg_shop_assigned
+            notify_tg_shop_assigned(wo.tg_chat_id, wo.wo_number, wo.shop_name, wo.business_id)
+        except Exception:  # noqa: BLE001
+            pass
     return _wo_out(db, wo, detail=True)
 
 
