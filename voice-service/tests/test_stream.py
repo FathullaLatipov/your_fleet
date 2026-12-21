@@ -1,5 +1,5 @@
 """WS /stream session: authorization, once-guarded finalize -> result callback, and the
-sequential worker-await. Driven by the Fake harness from test_phone (no Twilio, no paid API)."""
+sequential worker-await. Driven by the Fake harness from tests.harness (no Twilio, no paid API)."""
 
 import asyncio
 import json
@@ -11,7 +11,7 @@ from starlette.websockets import WebSocketDisconnect
 
 import voice_service.jobs as jobs
 import voice_service.phone_live as phone_live
-from tests.test_phone import FakeStream, FakeTTS, VoicemailStream, media, until
+from tests.harness import FakeStream, FakeTTS, VoicemailStream, media, until
 from voice_service import callback, edge_client
 from voice_service.app import create_app
 from voice_service.brain import Action

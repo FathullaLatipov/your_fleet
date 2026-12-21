@@ -58,7 +58,7 @@ def _run_recorded_call(
 
     from fastapi.testclient import TestClient
 
-    from tests.test_phone import media
+    from tests.harness import media
     from tests.test_stream import (
         ShopStream,
         add_job,
