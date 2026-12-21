@@ -1,6 +1,6 @@
 """Conversation profile for calling a truck-repair shop and collecting an itemized quote."""
 
-import re
+import html
 from collections.abc import Sequence
 from typing import Any
 
@@ -96,16 +96,15 @@ def opening_line(carrier_name: str) -> str:
     )
 
 
-_TAG = re.compile(r"</?\s*caller_context\s*>", re.IGNORECASE)
 MAX_QUESTIONS = 10
 
 
 def _clean(value: Any, limit: int) -> str:
-    """Untrusted text -> one line, no control chars, no delimiter tags, length-capped."""
+    """Untrusted text -> one line, no control chars, length-capped, then HTML-escaped so it can
+    never form a tag (the data-block delimiter is unforgeable regardless of ordering)."""
     text = "" if value is None else str(value)
-    text = _TAG.sub(" ", text)
     text = "".join(" " if (c.isspace() or ord(c) < 32 or ord(c) == 127) else c for c in text)
-    return " ".join(text.split())[:limit]
+    return html.escape(" ".join(text.split())[:limit], quote=False)
 
 
 def shop_system_prompt(
