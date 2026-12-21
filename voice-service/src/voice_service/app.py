@@ -16,6 +16,7 @@ import hmac
 import json
 import logging
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
@@ -108,7 +109,10 @@ def create_app(
 
         async def send(event: dict) -> None:
             if recorder is not None and event.get("event") == "media":
-                recorder.feed_outbound(base64.b64decode(event["media"]["payload"]))
+                try:
+                    recorder.feed_outbound(base64.b64decode(event["media"]["payload"]))
+                except Exception:  # a bad payload must never break the call
+                    log.warning("recording tap failed call_id=%s", call_id)
             await ws.send_text(json.dumps(event))
 
         try:
@@ -146,9 +150,11 @@ def create_app(
             # Only the claiming session (it built `phone`) finalizes and releases the
             # worker; mark_finalized gates the result POST to exactly once.
             if phone is not None:
-                if store.mark_finalized(call_id):
-                    await _finalize(settings, job, phone, recorder)
-                store.finish(call_id)
+                try:
+                    if store.mark_finalized(call_id):
+                        await _finalize(settings, job, phone, recorder)
+                finally:
+                    store.finish(call_id)  # always release the sequential worker
 
     return app
 
@@ -174,17 +180,42 @@ async def _finalize(
         phone.actions, phone.transcript, report, answered=answered, voicemail=voicemail
     )
     token = settings.voice_service_token
-    # Consent-on-objection: finalize() deletes the audio and returns None when declined,
-    # so a path here is always one that may be uploaded. Done before the callback so the
-    # file is removed even if the result POST fails.
-    recording_path = recorder.finalize(body["outcome"])
+    # Fail-closed consent: keep the audio only for outcomes we retain and only if the shop
+    # never declined at any point; otherwise finalize() deletes it and returns None.
+    recording_path = None
     try:
-        await callback.post_result(job.callback_url, token, body)
+        recording_path = recorder.finalize(_should_keep_recording(body["outcome"], phone.actions))
     except Exception:
-        log.error("result callback failed call_id=%s", job.call_id)
-        return
-    if recording_path:
+        log.error("recording finalize failed call_id=%s", job.call_id)
+    try:
         try:
-            await callback.put_recording(job.callback_url, token, recording_path)
+            await callback.post_result(job.callback_url, token, body)
         except Exception:
-            log.error("recording upload failed call_id=%s", job.call_id)
+            log.error("result callback failed call_id=%s", job.call_id)
+            return
+        if recording_path:
+            try:
+                await callback.put_recording(job.callback_url, token, recording_path)
+            except Exception:
+                log.error("recording upload failed call_id=%s", job.call_id)
+    finally:
+        # The backend is the system of record: never leave PII audio on this host.
+        if recording_path:
+            try:
+                Path(recording_path).unlink(missing_ok=True)
+            except OSError:
+                log.error("recording cleanup failed call_id=%s", job.call_id)
+
+
+_KEEP_OUTCOMES = {"quoted", "no_quote", "callback_requested"}
+
+
+def _should_keep_recording(outcome: str, actions) -> bool:
+    """Consent is a one-way latch: any "declined" set_outcome during the call forbids
+    keeping the audio, even if the final outcome differs."""
+    # phone.actions are {"name", "input"} dicts (the shape build_result reads).
+    declined = any(
+        a.get("name") == "set_outcome" and (a.get("input") or {}).get("outcome") == "declined"
+        for a in actions
+    )
+    return outcome in _KEEP_OUTCOMES and not declined
