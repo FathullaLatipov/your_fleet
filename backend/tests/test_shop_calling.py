@@ -539,3 +539,94 @@ def test_driver_accept_rejects_foreign_quote(client, db, monkeypatch):
     foreign_qid = client.get(f"{BASE}/{wo2.id}/quotes", headers=h).json()["quotes"][0]["id"]
     r = client.post(f"{BASE}/{wo1.id}/driver-accept/{foreign_qid}", headers=h)
     assert r.status_code == 404
+
+
+# ------------------------------------------- Phase 2: result callback (Task 4)
+
+RESULT = "/api/internal/shop-calls"
+
+
+def _auth(token="secret"):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _queued_call(db, wo, business=None, phone="+16505550001"):
+    from app.models import WorkOrderCall, WorkOrderCallStatus
+    c = WorkOrderCall(work_order_id=wo.id,
+                      business_id=(business.id if business else None),
+                      phone=phone, engine="ringcentral",
+                      status=WorkOrderCallStatus.QUEUED)
+    db.add(c); db.commit()
+    return c
+
+
+def test_result_writes_quote_and_moves_to_quote_received(client, db, monkeypatch):
+    from app.models import (WorkOrderCall, WorkOrderCallStatus, WorkOrderQuote,
+                            WorkOrderStatus)
+    _enable(monkeypatch, voice_service_token="secret")
+    u, _ = _fleet(client, db)
+    b = _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-1001")
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo, business=b)
+    r = client.post(f"{RESULT}/{call.id}/result", headers=_auth(), json={
+        "outcome": "quoted", "total_cents": 54200, "eta_minutes": 90,
+        "eta_text": "today 3pm",
+        "breakdown": {"total_cents": 54200, "labor_cents": 9000, "tax_cents": 3200},
+        "transcript": [{"speaker": "shop", "text": "542 total"}],
+        "recording_path": "call-abc.wav", "voice": "rachel", "language": "en",
+        "costs": {"llm_usd": 0.02, "tts_chars": 500, "stt_usd": 0.01},
+    })
+    assert r.status_code == 200, r.text
+    db.refresh(wo)
+    assert wo.status == WorkOrderStatus.QUOTE_RECEIVED
+    q = db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).one()
+    assert q.price_cents == 54200 and q.eta_minutes == 90 and q.rank == 1
+    assert q.breakdown["labor_cents"] == 9000
+    assert q.distance_mi is not None and q.shop_name == "Tire A"
+    assert q.work_order_call_id == call.id
+    db.refresh(call)  # observe the callback's commit (separate session)
+    assert call.status == WorkOrderCallStatus.COMPLETED
+    assert call.recording_path == "call-abc.wav" and call.stt_usd == 0.01
+    assert call.voice == "rachel" and call.language == "en"
+
+
+def test_result_rejects_bad_bearer(client, db, monkeypatch):
+    _enable(monkeypatch, voice_service_token="secret")
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.post(f"{RESULT}/{call.id}/result", headers=_auth("wrong"),
+                    json={"outcome": "no_answer"})
+    assert r.status_code == 401
+
+
+def test_result_404_when_feature_disabled(client, db):
+    # feature off (default) -> 404 even with a valid-looking token
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.post(f"{RESULT}/{call.id}/result", headers=_auth(),
+                    json={"outcome": "no_answer"})
+    assert r.status_code == 404
+
+
+def test_result_unknown_call_id_404(client, db, monkeypatch):
+    import uuid as uu
+    _enable(monkeypatch, voice_service_token="secret")
+    r = client.post(f"{RESULT}/{uu.uuid4()}/result", headers=_auth(),
+                    json={"outcome": "no_answer"})
+    assert r.status_code == 404
+
+
+def test_result_retry_on_terminal_call_is_noop(client, db, monkeypatch):
+    from app.models import WorkOrderQuote
+    _enable(monkeypatch, voice_service_token="secret")
+    u, _ = _fleet(client, db)
+    b = _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-1001")
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo, business=b)
+    body = {"outcome": "quoted", "total_cents": 50000, "eta_minutes": 60}
+    assert client.post(f"{RESULT}/{call.id}/result", headers=_auth(), json=body).status_code == 200
+    # a retried callback for the now-terminal call must not insert a 2nd quote
+    assert client.post(f"{RESULT}/{call.id}/result", headers=_auth(), json=body).status_code == 200
+    assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
