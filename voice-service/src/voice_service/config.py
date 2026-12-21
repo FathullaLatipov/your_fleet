@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_ignore_empty=True, extra="ignore")
 
     company_name: str = "WolfCity Finance"
+
+    # Shared bearer for both directions: backend -> /calls and result callback.
+    voice_service_token: str = ""
+    # Node edge endpoint that places the RingCentral call.
+    edge_dial_url: str = ""
     # CALL_LANGUAGE, not LANGUAGE: gettext shells set LANGUAGE (e.g. "en_US:en").
     language: Literal["uz", "en", "ru"] = Field("uz", validation_alias="call_language")
 
