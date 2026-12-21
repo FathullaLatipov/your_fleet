@@ -35,7 +35,7 @@ export function attachBridge({ callSession: cs, ws, callId, log = () => {} }: Br
   const finish = () => {
     if (done) return;
     done = true;
-    streamer?.stop();
+    try { streamer?.stop(); } catch { log(`call ${callId} stop failed`); }
     streamer = null; buffer = []; pendingMark = null;
     send(sipStatus !== undefined ? { event: "stop", sipStatus } : { event: "stop" });
     ws.close();
@@ -69,8 +69,20 @@ export function attachBridge({ callSession: cs, ws, callId, log = () => {} }: Br
         const buf = Buffer.concat(buffer);
         buffer = [];
         if (buf.length === 0) { send({ event: "mark", mark: { name } }); break; }
+        if (streamer) { // never let a 2nd streamAudio throw
+          try { streamer.stop(); } catch { /* ignore */ }
+          streamer = null;
+        }
         pendingMark = name;
-        const s = cs.streamAudio(buf);
+        let s: Streamer;
+        try {
+          s = cs.streamAudio(buf);
+        } catch {
+          log(`call ${callId} streamAudio failed`);
+          streamer = null; pendingMark = null;
+          send({ event: "mark", mark: { name } }); // let Python's turn complete
+          break;
+        }
         streamer = s;
         s.once("finished", () => {
           if (streamer !== s || pendingMark !== name) return; // cleared meanwhile
@@ -80,7 +92,7 @@ export function attachBridge({ callSession: cs, ws, callId, log = () => {} }: Br
         break;
       }
       case "clear":
-        streamer?.stop();
+        try { streamer?.stop(); } catch { /* ignore */ }
         streamer = null; buffer = []; pendingMark = null;
         break;
     }
@@ -88,7 +100,8 @@ export function attachBridge({ callSession: cs, ws, callId, log = () => {} }: Br
   ws.on("close", () => {
     if (done) return;
     done = true;
-    streamer?.stop();
-    Promise.resolve(cs.hangup()).catch(() => {});
+    try { streamer?.stop(); } catch { /* ignore */ }
+    try { Promise.resolve(cs.hangup()).catch(() => {}); } catch { /* ignore */ }
   });
+  return { finish };
 }

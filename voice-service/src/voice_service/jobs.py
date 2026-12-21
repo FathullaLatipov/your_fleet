@@ -87,7 +87,7 @@ async def process_next(store: JobStore, settings: Settings) -> None:
     if job is None:
         return
     try:
-        await edge_client.dial(settings.edge_dial_url, job.call_id, job.phone)
+        await edge_client.dial(settings.edge_dial_url, settings.voice_service_token, job.call_id, job.phone)
     except Exception:
         log.warning("dial failed call_id=%s", call_id)
         store.discard(call_id)

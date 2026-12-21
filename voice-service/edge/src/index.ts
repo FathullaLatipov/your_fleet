@@ -1,7 +1,9 @@
 import http from "node:http";
+import { EventEmitter } from "node:events";
 import Softphone from "ringcentral-softphone";
 import WebSocket from "ws";
 import { attachBridge } from "./bridge.ts";
+import { authorizeDial, validateDialBody } from "./validate.ts";
 
 const env = (k: string) => {
   const v = process.env[k];
@@ -36,9 +38,10 @@ async function main() {
     let cs: any;
     try {
       cs = await softphone.call(phone);
-    } catch {
+    } catch (e: any) {
+      console.error(`softphone.call failed call_id=${callId}: ${e?.name ?? "Error"}`);
       // Dial failed outright: still start+stop so Python finalizes (no_answer).
-      const fake: any = new (await import("node:events")).EventEmitter();
+      const fake: any = new EventEmitter();
       fake.streamAudio = () => { throw new Error("no call"); };
       fake.hangup = () => {};
       attachBridge({ callSession: fake, ws: ws as any, callId, log });
@@ -46,27 +49,33 @@ async function main() {
       busy = false;
       return;
     }
-    const timer = setTimeout(() => { try { cs.hangup(); } catch {} }, CALL_TIMEOUT_MS);
+    const bridge = attachBridge({ callSession: cs, ws: ws as any, callId, log });
+    const timer = setTimeout(() => {
+      try { cs.hangup(); } catch {}
+      bridge.finish(); // force stop+close even if the SDK never disposes
+      busy = false;
+    }, CALL_TIMEOUT_MS);
     cs.once("disposed", () => { clearTimeout(timer); busy = false; });
-    attachBridge({ callSession: cs, ws: ws as any, callId, log });
   };
 
   const server = http.createServer((req, res) => {
     if (req.method !== "POST" || req.url !== "/dial") { res.writeHead(404).end(); return; }
+    if (!authorizeDial(req.headers.authorization, token)) { res.writeHead(401).end(); return; }
     let body = "";
     req.on("data", (c) => { body += c; if (body.length > 4096) req.destroy(); });
     req.on("end", () => {
       let p: any;
       try { p = JSON.parse(body); } catch { res.writeHead(400).end(); return; }
-      if (typeof p?.call_id !== "string" || typeof p?.phone !== "string") { res.writeHead(400).end(); return; }
+      const v = validateDialBody(p);
+      if (!v) { res.writeHead(400).end(); return; }
       if (busy) { res.writeHead(409).end(); return; }
       busy = true;
-      console.log(`dial call_id=${p.call_id}`);
-      dial(p.call_id, p.phone).catch((e) => { busy = false; console.error(`dial failed call_id=${p.call_id}: ${e?.message}`); });
+      console.log(`dial call_id=${v.call_id}`);
+      dial(v.call_id, v.phone).catch((e) => { busy = false; console.error(`dial failed call_id=${v.call_id}: ${e?.name ?? "Error"}`); });
       res.writeHead(202, { "content-type": "application/json" }).end(JSON.stringify({ accepted: true }));
     });
   });
-  server.listen(Number(process.env.EDGE_PORT || 8787));
+  server.listen(Number(process.env.EDGE_PORT || 8787), process.env.EDGE_HOST || "127.0.0.1");
 
   process.on("SIGINT", () => { try { softphone.revoke(); } catch {} process.exit(0); });
 }
