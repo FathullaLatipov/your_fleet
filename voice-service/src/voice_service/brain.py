@@ -312,11 +312,17 @@ class ClaudeBrain(NameMemory):
         client: anthropic.AsyncAnthropic | None = None,
         memory: str | None = None,
         today: str | None = None,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        system: str | None = None,
     ) -> None:
         super().__init__()
         self._settings = settings
         self._client = client or anthropic.AsyncAnthropic(api_key=settings.anthropic_api_key)
-        self._system = system_prompt(settings.company_name, settings.language, memory, today)
+        self._tools = tools or TOOLS
+        self._system = system or system_prompt(
+            settings.company_name, settings.language, memory, today
+        )
         self.messages: list[dict[str, Any]] = []
         # Results for tool calls that came after the spoken text. They ride along with
         # the caller's next words instead of costing a round trip while the caller waits.
@@ -362,7 +368,7 @@ class ClaudeBrain(NameMemory):
                 model=self._settings.llm_model,
                 max_tokens=4000,
                 system=self._system,
-                tools=TOOLS,
+                tools=self._tools,
                 messages=self.messages,
                 **({"output_config": effort} if effort else {}),
                 **(
@@ -449,7 +455,14 @@ class ScriptedBrain:
         return turn
 
 
-def build_brain(settings: Settings, memory: str | None = None, today: str | None = None) -> Brain:
+def build_brain(
+    settings: Settings,
+    *,
+    tools: list[dict[str, Any]] | None = None,
+    system: str | None = None,
+    memory: str | None = None,
+    today: str | None = None,
+) -> Brain:
     """`memory`: what is already known about this lead, for the system prompt. `today`:
     the caller's local date and time, so "ertaga soat ikkida" becomes a real date."""
     if not settings.llm_enabled:
@@ -458,4 +471,4 @@ def build_brain(settings: Settings, memory: str | None = None, today: str | None
         from voice_service.brain_gemini import GeminiBrain
 
         return GeminiBrain(settings, memory=memory, today=today)
-    return ClaudeBrain(settings, memory=memory, today=today)
+    return ClaudeBrain(settings, memory=memory, today=today, tools=tools, system=system)
