@@ -956,3 +956,79 @@ def test_get_quotes_ringcentral_fails_closed_without_public_api_base(client, db,
                     json={"call_type": "roadside"})
     assert r.status_code == 503
     assert len(cap.calls) == 0
+
+
+# ---------------------- Final-review fixes (Important #1, #2, #3) ----------------
+
+def test_dispatch_zero_dialed_runs_empty_path(db, monkeypatch):
+    """Review #1: when the gate blocks every candidate (0 dispatched, 0 in
+    flight), the empty-path must be REPORTED now — no silent stall."""
+    from app.config import get_settings
+    from app.models import WorkOrderEvent
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    s = get_settings()
+    monkeypatch.setattr(s, "shop_call_allowlist", "+19999999999")  # matches nothing
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7301")
+    wo = _make_wo(db)
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert len(cap.calls) == 0
+    events = db.query(WorkOrderEvent).filter_by(work_order_id=wo.id).all()
+    assert any((e.note or "").startswith("AI calls reached no quotes") for e in events)
+
+
+def test_dispatch_all_failed_runs_empty_path(db, monkeypatch):
+    """Review #1: when every dispatch fails (rows FAILED, 0 in flight), the
+    empty-path runs now rather than stalling with no callback ever arriving."""
+    from app.models import WorkOrderEvent
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch(fail=True)
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7302")
+    wo = _make_wo(db)
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    events = db.query(WorkOrderEvent).filter_by(work_order_id=wo.id).all()
+    assert any((e.note or "").startswith("AI calls reached no quotes") for e in events)
+
+
+def test_quote_call_id_unique_prevents_double_insert(db):
+    """Review #2 backstop: at most one quote per AI call. A duplicate/concurrent
+    result callback that tries to insert a second quote for the same
+    WorkOrderCall is rejected by the partial unique index."""
+    import pytest
+    from sqlalchemy.exc import IntegrityError
+    from app.models import WorkOrderQuote
+    b = _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7401")
+    wo = _make_wo(db)
+    call = _queued_call(db, wo, business=b)
+    db.add(WorkOrderQuote(work_order_id=wo.id, shop_name="A", price_cents=1,
+                          work_order_call_id=call.id))
+    db.commit()
+    db.add(WorkOrderQuote(work_order_id=wo.id, shop_name="B", price_cents=2,
+                          work_order_call_id=call.id))
+    with pytest.raises(IntegrityError):
+        db.commit()
+    db.rollback()
+
+
+def test_calling_hours_default_now_uses_configured_tz(monkeypatch):
+    """Review #3: the calling-hours window is evaluated in the configured
+    timezone, not naive server/UTC time."""
+    from datetime import datetime
+    from types import SimpleNamespace
+    from app.services.shop_calling import orchestrator
+    captured = {}
+
+    class _FakeDT:
+        @staticmethod
+        def now(tz=None):
+            captured["tz"] = tz
+            return datetime(2026, 12, 22, 10, 0, tzinfo=tz)  # 10:00 local in tz
+
+    monkeypatch.setattr(orchestrator, "datetime", _FakeDT)
+    s = SimpleNamespace(shop_call_allowlist_set=set(),
+                        shop_call_calling_hours="08:00-18:00",
+                        shop_call_timezone="America/Chicago")
+    assert orchestrator._dialable("+16505550001", s) is True
+    assert str(captured["tz"]) == "America/Chicago"

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -189,7 +190,12 @@ def _dialable(phone: str | None, settings, *, now: datetime | None = None) -> bo
             return False
     hours = (getattr(settings, "shop_call_calling_hours", "") or "").strip()
     if hours:
-        now = now or datetime.now()
+        if now is None:
+            tz_name = (getattr(settings, "shop_call_timezone", "") or "").strip()
+            try:
+                now = datetime.now(ZoneInfo(tz_name)) if tz_name else datetime.now()
+            except Exception:
+                now = datetime.now()  # unknown/bad tz never blocks dialing
         try:
             start_s, end_s = hours.split("-")
             sh, sm = (int(x) for x in start_s.split(":"))
@@ -259,6 +265,11 @@ def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
     dispatched = _dispatch_to_candidates(db, wo, candidates,
                                          callback_base=callback_base, settings=settings)
     db.commit()
+    # If nothing is in flight (every candidate gated out, or all dispatches
+    # failed), report the empty path now — no result callback will ever arrive
+    # to trigger it. When calls ARE in flight this is a no-op (completion is
+    # driven by the callbacks).
+    on_call_settled(db, wo.id, callback_base=callback_base)
     return QuoteRunSummary(called=dispatched, no_quotes=True)
 
 
@@ -273,22 +284,25 @@ def outstanding_calls(db: Session, wo_id) -> int:
 
 
 def _manual_fallback_event(db: Session, wo: WorkOrder) -> None:
-    """Phase-1 "nobody quoted" message: list the called shops to ring by hand."""
+    """Phase-1 "nobody quoted" message: list the called shops to ring by hand,
+    and push the same manual list to the driver's Telegram chat (best-effort) so
+    a driver who was told "calling shops…" gets closure instead of silence."""
     rows = db.execute(
         select(WorkOrderCall).where(WorkOrderCall.work_order_id == wo.id)
     ).scalars().all()
-    manual = []
+    no_answer: list[dict] = []
     for r in rows:
         name = "Shop"
         if r.business_id:
             b = db.get(Business, r.business_id)
             name = (b.name if b else None) or "Shop"
         if r.phone:
-            manual.append(f"{name} {r.phone}")
+            no_answer.append({"name": name, "phone": r.phone})
     note = "AI calls reached no quotes. "
-    note += ("Call manually: " + "; ".join(manual)) if manual else \
-        "No matching shops found nearby."
+    note += ("Call manually: " + "; ".join(f"{n['name']} {n['phone']}" for n in no_answer)) \
+        if no_answer else "No matching shops found nearby."
     _sys_event(db, wo, note=note)
+    _notify_telegram(wo, [], no_answer)
 
 
 def on_call_settled(db: Session, wo_id, *, callback_base: str) -> None:

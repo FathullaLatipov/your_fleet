@@ -104,7 +104,10 @@ def post_result(call_id: uuid.UUID, body: ShopCallResultIn,
                 _flag: None = Depends(_require_enabled),
                 _auth: None = Depends(_require_voice_auth),
                 db: Session = Depends(get_db)):
-    call = db.get(WorkOrderCall, call_id)
+    # Row-lock the call so two concurrent callbacks for it serialize: the second
+    # blocks here until the first commits, then sees the terminal status and
+    # no-ops. The unique index on work_order_call_id is the backstop.
+    call = db.get(WorkOrderCall, call_id, with_for_update=True)
     if call is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Call not found")
     # Idempotent: a retried callback for an already-settled call does nothing.

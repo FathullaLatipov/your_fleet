@@ -31,6 +31,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
@@ -919,8 +920,14 @@ class WorkOrderQuote(Base):
     breakdown: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
-    __table_args__ = (CheckConstraint("price_cents IS NULL OR price_cents >= 0",
-                                      name="ck_quote_price"),)
+    __table_args__ = (
+        CheckConstraint("price_cents IS NULL OR price_cents >= 0", name="ck_quote_price"),
+        # One quote per AI call: prevents a duplicate/concurrent result callback
+        # from inserting a second quote for the same WorkOrderCall. Manual quotes
+        # (work_order_call_id IS NULL) are exempt via the partial predicate.
+        Index("uq_quote_call", "work_order_call_id", unique=True,
+              postgresql_where=text("work_order_call_id IS NOT NULL")),
+    )
 
 
 class WorkOrderCall(Base):

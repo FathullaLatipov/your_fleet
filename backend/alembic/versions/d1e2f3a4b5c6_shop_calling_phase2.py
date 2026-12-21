@@ -25,9 +25,14 @@ def upgrade() -> None:
     op.add_column("work_order_calls", sa.Column("language", sa.String(length=8), nullable=True))
     op.add_column("work_order_calls", sa.Column("stt_usd", sa.Float(), nullable=True))
     op.add_column("work_orders", sa.Column("tg_quotes_msg_id", sa.BigInteger(), nullable=True))
+    # One quote per AI call — blocks a duplicate/concurrent result callback from
+    # inserting a second quote for the same call. Manual quotes (NULL) exempt.
+    op.create_index("uq_quote_call", "work_order_quotes", ["work_order_call_id"],
+                    unique=True, postgresql_where=sa.text("work_order_call_id IS NOT NULL"))
 
 
 def downgrade() -> None:
+    op.drop_index("uq_quote_call", table_name="work_order_quotes")
     op.drop_column("work_orders", "tg_quotes_msg_id")
     op.drop_column("work_order_calls", "stt_usd")
     op.drop_column("work_order_calls", "language")

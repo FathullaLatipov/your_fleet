@@ -51,6 +51,9 @@ class Settings(BaseSettings):
     voice_service_token: str = ""
     shop_call_allowlist: str = ""
     shop_call_calling_hours: str = ""
+    # IANA timezone the calling-hours window is interpreted in (containers run
+    # UTC, so a naive clock would enforce the wrong real-world hours — TCPA).
+    shop_call_timezone: str = "America/Chicago"
     shop_call_max_call_s: int = 180
     # Public base URL of THIS API, so the voice-service knows where to POST call
     # results. The web path falls back to the request's own base URL when unset;
