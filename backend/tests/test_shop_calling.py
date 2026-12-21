@@ -499,6 +499,67 @@ def test_second_empty_completion_falls_back_to_manual_not_expand(db, monkeypatch
     assert any("Call manually" in (e.note or "") for e in events)
 
 
+# ------------------------------------------- Phase 2: progressive Telegram (Task 7)
+
+class _FakeTG:
+    def __init__(self):
+        self.sent = []
+        self.edited = []
+        self._next_id = 100
+
+    def send_inline(self, chat_id, text, rows):
+        self._next_id += 1
+        self.sent.append({"chat_id": chat_id, "text": text, "rows": rows,
+                          "mid": self._next_id})
+        return self._next_id
+
+    def edit_inline(self, chat_id, message_id, text, rows):
+        self.edited.append({"chat_id": chat_id, "message_id": message_id,
+                            "text": text, "rows": rows})
+
+    def send_message(self, chat_id, text, buttons=None):
+        self.sent.append({"chat_id": chat_id, "text": text})
+
+
+def _tg_wo_with_quote(db, chat_id=555, msg_id=None):
+    from app.models import WorkOrderQuote
+    wo = _make_wo(db)
+    wo.tg_chat_id = chat_id
+    wo.tg_quotes_msg_id = msg_id
+    db.commit()
+    q = WorkOrderQuote(work_order_id=wo.id, shop_name="Tire A", price_cents=50000,
+                       eta_minutes=60, distance_mi=3.0, rank=1)
+    db.add(q); db.commit()
+    return wo, q
+
+
+def test_first_quote_sends_and_stores_message_id(db):
+    from app.services.telegram import notify_tg_quotes_ready
+    wo, q = _tg_wo_with_quote(db, msg_id=None)
+    fake = _FakeTG()
+    notify_tg_quotes_ready(wo, [q], client=fake, db=db)
+    assert len(fake.sent) == 1 and len(fake.edited) == 0
+    db.refresh(wo)
+    assert wo.tg_quotes_msg_id == fake.sent[0]["mid"]
+
+
+def test_subsequent_quote_edits_same_message(db):
+    from app.services.telegram import notify_tg_quotes_ready
+    wo, q = _tg_wo_with_quote(db, msg_id=101)
+    fake = _FakeTG()
+    notify_tg_quotes_ready(wo, [q], client=fake, db=db)
+    assert len(fake.edited) == 1 and len(fake.sent) == 0
+    assert fake.edited[0]["message_id"] == 101
+
+
+def test_notify_without_db_falls_back_to_send_only(db):
+    from app.services.telegram import notify_tg_quotes_ready
+    wo, q = _tg_wo_with_quote(db, msg_id=101)  # msg id set, but no db passed
+    fake = _FakeTG()
+    notify_tg_quotes_ready(wo, [q], client=fake)  # Phase-1 caller: no db
+    assert len(fake.sent) == 1 and len(fake.edited) == 0
+
+
 # ---------------------------------------------------------------- Task 6: web API
 
 from tests.test_api import client, login, make_user  # noqa: E402,F401

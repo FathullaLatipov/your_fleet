@@ -141,15 +141,29 @@ class TelegramClient:
         except httpx.HTTPError:
             pass
 
-    def send_inline(self, chat_id: int, text: str, rows: list[list[dict]]) -> None:
+    def send_inline(self, chat_id: int, text: str, rows: list[list[dict]]) -> int | None:
         """Send a message with an arbitrary inline keyboard. Each button dict is a
         Telegram InlineKeyboardButton, e.g. {"text": "...", "callback_data": "..."}
-        or {"text": "...", "web_app": {"url": "..."}}."""
-        self._call("sendMessage", {
+        or {"text": "...", "web_app": {"url": "..."}}. Returns the new message id."""
+        res = self._call("sendMessage", {
             "chat_id": chat_id, "text": text, "parse_mode": "HTML",
             "disable_web_page_preview": True,
             "reply_markup": {"inline_keyboard": rows},
         })
+        return (res or {}).get("result", {}).get("message_id")
+
+    def edit_inline(self, chat_id: int, message_id: int, text: str,
+                    rows: list[list[dict]]) -> None:
+        """Edit an existing inline-keyboard message in place (progressive
+        shortlist). Best-effort: a Telegram hiccup must never fail the caller."""
+        try:
+            self._call("editMessageText", {
+                "chat_id": chat_id, "message_id": message_id, "text": text,
+                "parse_mode": "HTML", "disable_web_page_preview": True,
+                "reply_markup": {"inline_keyboard": rows},
+            })
+        except httpx.HTTPError:
+            pass
 
 
 HELP = ("👋 This is the YourFleet driver bot.\n\n"
@@ -761,11 +775,15 @@ def _cb_accept_quote(db: Session, chat_id: int, quote_id_str: str,
 
 
 def notify_tg_quotes_ready(wo, quotes: list, no_answer: list | None = None,
-                           *, client: TelegramClient | None = None) -> None:
+                           *, client: TelegramClient | None = None, db=None) -> None:
     """Post the AI shop-calling result to the driver's Telegram chat: a ranked
     shortlist with one "Book" button per quote, or — when no shop answered — the
     shops' phone numbers to call manually. Best-effort; never raises. Opens its own
-    bot client when none is passed (the orchestrator's cross-surface push)."""
+    bot client when none is passed (the orchestrator's cross-surface push).
+
+    Progressive shortlist (async path): when `db` is given, the quote message is
+    sent once and its id persisted on `wo.tg_quotes_msg_id`, then EDITED in place
+    as later quotes arrive. Phase-1 callers pass no `db` and get send-only."""
     try:
         chat_id = getattr(wo, "tg_chat_id", None)
         if not chat_id:
@@ -788,7 +806,15 @@ def notify_tg_quotes_ready(wo, quotes: list, no_answer: list | None = None,
                 lines.append(f"• <b>{html.escape(q.shop_name or 'Shop')}</b>{html.escape(detail)}")
                 rows.append([{"text": f"Book {(q.shop_name or 'shop')[:28]}",
                               "callback_data": f"wo:accept:{q.id}"}])
-            cl.send_inline(int(chat_id), "\n".join(lines), rows)
+            text = "\n".join(lines)
+            existing_mid = getattr(wo, "tg_quotes_msg_id", None)
+            if db is not None and existing_mid:
+                cl.edit_inline(int(chat_id), int(existing_mid), text, rows)
+            else:
+                mid = cl.send_inline(int(chat_id), text, rows)
+                if db is not None and mid:
+                    wo.tg_quotes_msg_id = mid
+                    db.commit()
         else:
             lines = ["No shop picked up just yet. You can call these directly:"]
             for n in (no_answer or []):

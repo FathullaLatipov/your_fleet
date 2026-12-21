@@ -159,8 +159,24 @@ def post_result(call_id: uuid.UUID, body: ShopCallResultIn, request: Request,
             select(WorkOrderQuote).where(WorkOrderQuote.work_order_id == wo.id)
         ).scalars().all()
         rank_quotes(all_quotes)
+        wrote_quote = True
+    else:
+        wrote_quote = False
 
     db.commit()
+
+    # Progressive shortlist: push/edit the driver's Telegram message as each
+    # quote lands (web polls listQuotes, so it needs no push). Best-effort.
+    if wrote_quote and wo.tg_chat_id:
+        from app.services.telegram import notify_tg_quotes_ready
+        ranked = db.execute(
+            select(WorkOrderQuote).where(WorkOrderQuote.work_order_id == wo.id)
+        ).scalars().all()
+        ranked.sort(key=lambda q: (q.rank is None, q.rank or 0, q.created_at))
+        try:
+            notify_tg_quotes_ready(wo, ranked, client=None, db=db)
+        except Exception:  # noqa: BLE001 - a notify hiccup must never fail the callback
+            pass
 
     # Completion: when this was the last in-flight call, run the empty-path
     # fallback (radius-expand once, else manual list). callback_base is this
