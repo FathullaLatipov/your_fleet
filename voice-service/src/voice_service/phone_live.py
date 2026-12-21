@@ -90,6 +90,7 @@ class PhoneCall:
         follow_up: bool = False,
         today: str | None = None,
         recording_notice: bool = True,
+        greeting: str | None = None,
     ) -> None:
         self.settings = settings
         self.language = settings.language
@@ -106,6 +107,9 @@ class PhoneCall:
         self._brain = brain or build_brain(settings, memory=memory, today=today)
         self.follow_up = follow_up
         self.recording_notice = recording_notice
+        # A caller supplied first line (e.g. the shop profile's opening_line). None: the
+        # default company greeting is used, as the board-call path does.
+        self._greeting = greeting
         self.stream_sid = ""
         self.call_sid = ""
         self.clocks: dict[int, TurnClock] = {}
@@ -163,7 +167,7 @@ class PhoneCall:
         self.call_sid = start.get("callSid", "")
         self._stt = self._new_stt()
         await self._stt.start()
-        line = opening_line(
+        line = self._greeting or opening_line(
             self.settings.company_name,
             self.lead_name,
             self.language,
