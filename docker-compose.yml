@@ -45,6 +45,18 @@ services:
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-lite-latest}
+      # Driver AI shop-calling (Phase 1 flag + mock) and Phase 2 (real calls via
+      # the Node voice-service). Keep SHOP_CALL_ENGINE=mock until the voice-
+      # service is live; set it to "ringcentral" to switch on real calls.
+      SHOP_CALL_ENABLED: ${SHOP_CALL_ENABLED:-false}
+      SHOP_CALL_ENGINE: ${SHOP_CALL_ENGINE:-mock}
+      SHOP_CALL_MAX_SHOPS: ${SHOP_CALL_MAX_SHOPS:-5}
+      VOICE_SERVICE_URL: ${VOICE_SERVICE_URL:-}
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      SHOP_CALL_ALLOWLIST: ${SHOP_CALL_ALLOWLIST:-}
+      SHOP_CALL_CALLING_HOURS: ${SHOP_CALL_CALLING_HOURS:-}
+      SHOP_CALL_MAX_CALL_S: ${SHOP_CALL_MAX_CALL_S:-180}
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-}
       ENVIRONMENT: production
       MEDIA_DIR: /app/media
     ports:
@@ -98,6 +110,18 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       FRONTEND_URL: ${FRONTEND_URL:-https://your-fleet.vercel.app}
+      # Shop-calling: the bot's "Find shops (AI quotes)" button dials via the
+      # same engine. PUBLIC_API_BASE lets the voice-service post results back to
+      # the API (the bot process has no request to derive it from).
+      SHOP_CALL_ENABLED: ${SHOP_CALL_ENABLED:-false}
+      SHOP_CALL_ENGINE: ${SHOP_CALL_ENGINE:-mock}
+      SHOP_CALL_MAX_SHOPS: ${SHOP_CALL_MAX_SHOPS:-5}
+      VOICE_SERVICE_URL: ${VOICE_SERVICE_URL:-}
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      SHOP_CALL_ALLOWLIST: ${SHOP_CALL_ALLOWLIST:-}
+      SHOP_CALL_CALLING_HOURS: ${SHOP_CALL_CALLING_HOURS:-}
+      SHOP_CALL_MAX_CALL_S: ${SHOP_CALL_MAX_CALL_S:-180}
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-}
       ENVIRONMENT: production
       # Walk-around videos sent to the bot are written here; the api serves them
       # from the same volume, so both must point at the same mount.
