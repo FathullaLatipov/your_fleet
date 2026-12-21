@@ -9,11 +9,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import (
+    Business,
     WorkOrder,
     WorkOrderCall,
     WorkOrderCallStatus,
@@ -174,28 +175,19 @@ def _build_call_context(wo: WorkOrder, cand) -> dict:
     }
 
 
-def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
-                         callback_base: str) -> QuoteRunSummary:
-    """Async counterpart of run_quote_calls for the ringcentral engine: find
-    candidate shops, create a QUEUED WorkOrderCall per shop not already called,
-    and POST a call job to the voice-service for each. Results arrive later via
-    the internal result callback. Row-locks the work order first (same as the
-    inline path) so concurrent dispatches serialize. Returns a summary whose
-    `called` is the number of jobs actually dispatched."""
-    settings = get_settings()
-    wo = db.get(WorkOrder, wo_id, with_for_update=True)
-    if wo is None:
-        raise ValueError("work order not found")
-    if not ensure_location(db, wo):
-        return QuoteRunSummary(unresolved_location=True)
+_EXPAND_MARKER = "shop-call: radius expanded"
 
-    cap = max_shops or settings.shop_call_max_shops
-    candidates = find_candidate_shops(db, wo, max_shops=cap)
+
+def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
+                            callback_base: str, settings) -> int:
+    """Create a QUEUED WorkOrderCall + POST a job for each candidate whose
+    business has no call row for this work order yet (per-(WO,business) dedupe).
+    A candidate the voice-service refuses is marked FAILED. Returns the count
+    actually dispatched. Caller commits."""
     already = set(db.execute(
         select(WorkOrderCall.business_id).where(WorkOrderCall.work_order_id == wo.id)
     ).scalars().all())
     base = callback_base.rstrip("/")
-
     dispatched = 0
     for cand in candidates:
         if cand.business_id in already:
@@ -214,6 +206,96 @@ def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
         except VoiceDispatchError:
             call.status = WorkOrderCallStatus.FAILED
             call.ended_at = utcnow()
+        already.add(cand.business_id)
+    return dispatched
 
+
+def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
+                         callback_base: str) -> QuoteRunSummary:
+    """Async counterpart of run_quote_calls for the ringcentral engine: find
+    candidate shops and POST a call job for each shop not already called. Results
+    arrive later via the internal result callback. Row-locks the work order first
+    (same as the inline path) so concurrent dispatches serialize. Returns a
+    summary whose `called` is the number of jobs actually dispatched."""
+    settings = get_settings()
+    wo = db.get(WorkOrder, wo_id, with_for_update=True)
+    if wo is None:
+        raise ValueError("work order not found")
+    if not ensure_location(db, wo):
+        return QuoteRunSummary(unresolved_location=True)
+
+    cap = max_shops or settings.shop_call_max_shops
+    candidates = find_candidate_shops(db, wo, max_shops=cap)
+    dispatched = _dispatch_to_candidates(db, wo, candidates,
+                                         callback_base=callback_base, settings=settings)
     db.commit()
     return QuoteRunSummary(called=dispatched, no_quotes=True)
+
+
+def outstanding_calls(db: Session, wo_id) -> int:
+    """How many calls for this work order are still in flight (QUEUED/DIALING)."""
+    return db.execute(
+        select(func.count()).select_from(WorkOrderCall).where(
+            WorkOrderCall.work_order_id == wo_id,
+            WorkOrderCall.status.in_(
+                [WorkOrderCallStatus.QUEUED, WorkOrderCallStatus.DIALING]))
+    ).scalar_one()
+
+
+def _manual_fallback_event(db: Session, wo: WorkOrder) -> None:
+    """Phase-1 "nobody quoted" message: list the called shops to ring by hand."""
+    rows = db.execute(
+        select(WorkOrderCall).where(WorkOrderCall.work_order_id == wo.id)
+    ).scalars().all()
+    manual = []
+    for r in rows:
+        name = "Shop"
+        if r.business_id:
+            b = db.get(Business, r.business_id)
+            name = (b.name if b else None) or "Shop"
+        if r.phone:
+            manual.append(f"{name} {r.phone}")
+    note = "AI calls reached no quotes. "
+    note += ("Call manually: " + "; ".join(manual)) if manual else \
+        "No matching shops found nearby."
+    _sys_event(db, wo, note=note)
+
+
+def on_call_settled(db: Session, wo_id, *, callback_base: str) -> None:
+    """Called after each result callback settles a call. No-op until the batch is
+    done (no QUEUED/DIALING left). When done: with ≥1 quote the shortlist is
+    already delivered, so return. With zero quotes, expand the radius ONCE to
+    businesses not yet called; if already expanded (or nothing new to dial), fall
+    back to the manual-call list. Row-locks the work order so two simultaneous
+    final callbacks can't both expand."""
+    settings = get_settings()
+    wo = db.get(WorkOrder, wo_id, with_for_update=True)
+    if wo is None:
+        return
+    if outstanding_calls(db, wo_id) > 0:
+        return
+    quote_count = db.execute(
+        select(func.count()).select_from(WorkOrderQuote).where(
+            WorkOrderQuote.work_order_id == wo_id)
+    ).scalar_one()
+    if quote_count > 0:
+        return  # shortlist already delivered progressively
+
+    already_expanded = db.execute(
+        select(WorkOrderEvent.id).where(WorkOrderEvent.work_order_id == wo_id,
+                                        WorkOrderEvent.note == _EXPAND_MARKER)
+    ).first() is not None
+    if not already_expanded:
+        _sys_event(db, wo, note=_EXPAND_MARKER)
+        candidates = find_candidate_shops(
+            db, wo, max_shops=settings.shop_call_max_shops,
+            radius_steps=(150.0, 300.0, 500.0))
+        n = _dispatch_to_candidates(db, wo, candidates,
+                                    callback_base=callback_base, settings=settings)
+        if n == 0:  # nothing new to dial — go straight to the manual list
+            _manual_fallback_event(db, wo)
+        db.commit()
+        return
+
+    _manual_fallback_event(db, wo)
+    db.commit()

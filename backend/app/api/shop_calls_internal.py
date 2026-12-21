@@ -16,7 +16,7 @@ import secrets
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -34,6 +34,7 @@ from app.models import (
     utcnow,
 )
 from app.services.shop_calling.discovery import _haversine_mi
+from app.services.shop_calling.orchestrator import on_call_settled
 from app.services.shop_calling.ranking import rank_quotes
 
 router = APIRouter(prefix="/api/internal/shop-calls", tags=["internal"])
@@ -99,7 +100,7 @@ def _sys_event(db: Session, wo: WorkOrder, note: str,
 
 
 @router.post("/{call_id}/result")
-def post_result(call_id: uuid.UUID, body: ShopCallResultIn,
+def post_result(call_id: uuid.UUID, body: ShopCallResultIn, request: Request,
                 _flag: None = Depends(_require_enabled),
                 _auth: None = Depends(_require_voice_auth),
                 db: Session = Depends(get_db)):
@@ -160,6 +161,12 @@ def post_result(call_id: uuid.UUID, body: ShopCallResultIn,
         rank_quotes(all_quotes)
 
     db.commit()
+
+    # Completion: when this was the last in-flight call, run the empty-path
+    # fallback (radius-expand once, else manual list). callback_base is this
+    # API's own public base, so an expansion's new calls post back here too.
+    callback_base = str(request.base_url).rstrip("/")
+    on_call_settled(db, call.work_order_id, callback_base=callback_base)
     return {"ok": True, "status": call.status.value}
 
 

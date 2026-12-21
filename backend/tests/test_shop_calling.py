@@ -435,6 +435,70 @@ def test_dispatch_marks_failed_when_voice_service_unreachable(db, monkeypatch):
     assert rows[0].status == WorkOrderCallStatus.FAILED
 
 
+# ------------------------------------------- Phase 2: completion tracking (Task 6)
+
+def test_outstanding_counts_only_queued_and_dialing(db):
+    from app.models import WorkOrderCall, WorkOrderCallStatus as S
+    from app.services.shop_calling import orchestrator
+    wo = _make_wo(db)
+    for st in (S.QUEUED, S.DIALING, S.COMPLETED, S.NO_ANSWER, S.FAILED, S.BUSY):
+        db.add(WorkOrderCall(work_order_id=wo.id, engine="ringcentral", status=st))
+    db.commit()
+    assert orchestrator.outstanding_calls(db, wo.id) == 2
+
+
+def test_last_settle_with_quotes_does_not_expand(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus, WorkOrderQuote
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    b = _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-0001")
+    wo = _make_wo(db)
+    db.add(WorkOrderCall(work_order_id=wo.id, business_id=b.id, phone=b.phone,
+                         engine="ringcentral", status=WorkOrderCallStatus.COMPLETED))
+    db.add(WorkOrderQuote(work_order_id=wo.id, business_id=b.id, shop_name="Tire A",
+                          price_cents=50000, eta_minutes=60))
+    db.commit()
+    orchestrator.on_call_settled(db, wo.id, callback_base="https://api.example.com")
+    assert len(cap.calls) == 0  # batch done with a quote -> no expansion
+
+
+def test_last_settle_zero_quotes_expands_once_to_new_businesses(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    called = _shop(db, "Called", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-0001")
+    _shop(db, "Uncalled", 32.90, -96.80, BusinessCategory.TIRE, "(214) 555-0002")
+    wo = _make_wo(db)
+    db.add(WorkOrderCall(work_order_id=wo.id, business_id=called.id, phone=called.phone,
+                         engine="ringcentral", status=WorkOrderCallStatus.NO_ANSWER))
+    db.commit()
+    orchestrator.on_call_settled(db, wo.id, callback_base="https://api.example.com")
+    dialed = {c["phone"] for c in cap.calls}
+    assert "(214) 555-0002" in dialed          # the uncalled shop gets dialed
+    assert called.phone not in dialed          # the already-called one does not
+
+
+def test_second_empty_completion_falls_back_to_manual_not_expand(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus, WorkOrderEvent
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    b = _shop(db, "Called", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-0001")
+    wo = _make_wo(db)
+    db.add(WorkOrderCall(work_order_id=wo.id, business_id=b.id, phone=b.phone,
+                         engine="ringcentral", status=WorkOrderCallStatus.NO_ANSWER))
+    # expansion already happened once (marker present)
+    db.add(WorkOrderEvent(work_order_id=wo.id, actor_id=None,
+                          note=orchestrator._EXPAND_MARKER))
+    db.commit()
+    orchestrator.on_call_settled(db, wo.id, callback_base="https://api.example.com")
+    assert len(cap.calls) == 0
+    events = db.query(WorkOrderEvent).filter_by(work_order_id=wo.id).all()
+    assert any("Call manually" in (e.note or "") for e in events)
+
+
 # ---------------------------------------------------------------- Task 6: web API
 
 from tests.test_api import client, login, make_user  # noqa: E402,F401
