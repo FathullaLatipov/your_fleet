@@ -311,8 +311,10 @@ endpoint (which keeps its current two-step behavior for the dispatcher UI).
 
 The feature is additive and flag-gated, so it reverses cleanly:
 
-1. **Instant kill switch (no deploy):** set `SHOP_CALL_ENABLED=false` (the
-   default). All three web endpoints — `POST .../get-quotes`,
+1. **Kill switch (set env + restart the API, no code deploy):** set
+   `SHOP_CALL_ENABLED=false` (the default) and restart the API process — the
+   setting is read through an `lru_cache`d `get_settings()`, so it takes effect
+   on restart, not live. All three web endpoints — `POST .../get-quotes`,
    `GET .../quotes`, `POST .../driver-accept/{quote_id}` — 404, the web
    `ShopCallPanel` disappears (the detail page gates the whole block on
    `wo.shop_call_enabled`), and the Telegram "Find shops (AI quotes)" button is

@@ -60,7 +60,12 @@ def _notify_telegram(wo: WorkOrder, quotes: list[WorkOrderQuote],
 def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
                     notify: bool = True) -> QuoteRunSummary:
     settings = get_settings()
-    wo = db.get(WorkOrder, wo_id)
+    # Row-lock the work order before the idempotency check so two concurrent
+    # get-quotes (double-tap, two tabs, web + Telegram at once) serialize: the
+    # second blocks here until the first commits, then sees its call rows and
+    # bails — never a double dial. Matters most once real calls (Phase 2) cost
+    # money and ring a shop twice.
+    wo = db.get(WorkOrder, wo_id, with_for_update=True)
     if wo is None:
         raise ValueError("work order not found")
 

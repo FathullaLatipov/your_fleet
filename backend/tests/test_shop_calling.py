@@ -276,6 +276,51 @@ def test_run_quote_calls_is_idempotent(db, monkeypatch):
     assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
 
 
+def test_run_quote_calls_serializes_concurrent_dials_with_row_lock(db, monkeypatch):
+    """Review Focus #6: two concurrent get-quotes on one order must not double-dial.
+    run_quote_calls must take the work-order row lock (SELECT ... FOR UPDATE) as
+    its FIRST step, before the idempotency check, so a run that starts while
+    another holds the lock blocks *before* dialing — it must not sail past the
+    unlocked read and call the engine a second time. Simulated with a second
+    connection holding the row lock + a short lock_timeout; the discriminator is
+    whether the engine was invoked at all (rows alone can't tell, since a later
+    status UPDATE would conflict and roll back the dial either way)."""
+    import pytest
+    from sqlalchemy import text
+
+    from app.db import SessionLocal
+    from app.services.shop_calling import orchestrator
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-4001")
+    wo = _make_wo(db)
+    wo_id = wo.id
+
+    # Spy: did execution reach shop discovery (i.e. get past the locking read)?
+    reached = {"discovery": False}
+    real_find = orchestrator.find_candidate_shops
+
+    def _spy(*a, **k):
+        reached["discovery"] = True
+        return real_find(*a, **k)
+
+    monkeypatch.setattr(orchestrator, "find_candidate_shops", _spy)
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+
+    holder = SessionLocal()
+    holder.execute(text("SELECT id FROM work_orders WHERE id = :i FOR UPDATE"),
+                   {"i": str(wo_id)})  # request A holds the work-order row lock
+    try:
+        other = SessionLocal()
+        other.execute(text("SET LOCAL lock_timeout = '400ms'"))
+        with pytest.raises(Exception):  # blocked acquiring the lock -> times out
+            orchestrator.run_quote_calls(other, wo_id)
+        other.rollback(); other.close()
+    finally:
+        holder.rollback(); holder.close()
+
+    # With the lock taken first, the blocked run never reaches discovery/dial.
+    assert reached["discovery"] is False
+
+
 def test_run_quote_calls_flags_unresolved_location(db, monkeypatch):
     from app.services.shop_calling import discovery, orchestrator
     monkeypatch.setattr(discovery, "resolve_query", lambda _db, _q: {"mode": "none"})
