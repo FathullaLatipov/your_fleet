@@ -27,3 +27,74 @@ def test_workordercall_table_and_quote_columns_exist():
     quote_cols = set(WorkOrderQuote.__table__.columns.keys())
     for c in ("eta_minutes", "distance_mi", "work_order_call_id", "rank"):
         assert c in quote_cols, c
+
+
+# ---------------------------------------------------------------- Task 2: discovery
+
+from types import SimpleNamespace  # noqa: E402
+
+from app.models import Business, BusinessCategory, WorkOrderServiceType  # noqa: E402
+
+# Dallas anchor; 1° latitude ≈ 69 miles.
+_LAT, _LNG = 32.78, -96.80
+
+
+def _shop(db, name, lat, lng, category, phone):
+    b = Business(name=name, normalized_name=name.lower(), category=category,
+                 lat=lat, lng=lng, phone=phone, is_published=True)
+    db.add(b)
+    db.commit()
+    return b
+
+
+def _wo(service_type=WorkOrderServiceType.REPAIR, lat=_LAT, lng=_LNG, text="Dallas, TX"):
+    return SimpleNamespace(service_type=service_type, location_lat=lat,
+                           location_lng=lng, location_text=text)
+
+
+def test_find_candidate_shops_filters_by_service_and_phone(db):
+    # A REPAIR request reaches tire shops (tire ∈ REPAIR's category set) but not a
+    # pure towing shop; phoneless and far shops are excluded.
+    from app.services.shop_calling.discovery import find_candidate_shops
+
+    _shop(db, "Tire Near", 32.90, -96.80, BusinessCategory.TIRE, "(214) 555-0001")
+    _shop(db, "Tire NoPhone", 32.85, -96.80, BusinessCategory.TIRE, None)
+    _shop(db, "Towing Near", 32.88, -96.80, BusinessCategory.TOWING, "(214) 555-0002")
+    _shop(db, "Tire Far", 35.78, -96.80, BusinessCategory.TIRE, "(214) 555-0003")  # ~207 mi
+
+    shops = find_candidate_shops(db, _wo(WorkOrderServiceType.REPAIR), max_shops=5,
+                                 radius_steps=(50,))
+    names = [s.name for s in shops]
+    assert names == ["Tire Near"]  # phoneless, wrong-service, and far ones excluded
+    assert shops[0].phone and shops[0].distance_mi < 15
+
+
+def test_find_candidate_shops_expands_radius_until_enough(db):
+    from app.services.shop_calling.discovery import find_candidate_shops
+
+    _shop(db, "Tire 70mi", 33.78, -96.80, BusinessCategory.TIRE, "(214) 555-0010")  # ~69 mi
+    at50 = find_candidate_shops(db, _wo(WorkOrderServiceType.REPAIR), max_shops=1,
+                                radius_steps=(50,))
+    assert at50 == []
+    expanded = find_candidate_shops(db, _wo(WorkOrderServiceType.REPAIR), max_shops=1,
+                                    radius_steps=(50, 100))
+    assert [s.name for s in expanded] == ["Tire 70mi"]
+
+
+def test_ensure_location_geocodes_text_when_latlng_missing(db, monkeypatch):
+    from app.services.shop_calling import discovery
+
+    monkeypatch.setattr(discovery, "resolve_query",
+                        lambda _db, _q: {"mode": "point", "lat": 40.0, "lng": -75.0})
+    wo = _wo(lat=None, lng=None, text="Philadelphia, PA")
+    assert discovery.ensure_location(db, wo) is True
+    assert wo.location_lat == 40.0 and wo.location_lng == -75.0
+
+
+def test_ensure_location_false_when_unresolvable(db, monkeypatch):
+    from app.services.shop_calling import discovery
+
+    monkeypatch.setattr(discovery, "resolve_query", lambda _db, _q: {"mode": "none"})
+    wo = _wo(lat=None, lng=None, text="somewhere vague")
+    assert discovery.ensure_location(db, wo) is False
+    assert wo.location_lat is None
