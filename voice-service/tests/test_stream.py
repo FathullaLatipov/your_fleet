@@ -116,8 +116,11 @@ def start_event():
     }
 
 
-def ws_url(call_id: str = "call-1", token: str = TOKEN) -> str:
-    return f"/stream?call_id={call_id}&token={token}"
+def connect(client: TestClient, call_id: str = "call-1"):
+    """A /stream connection authenticated the only supported way: the bearer header."""
+    return client.websocket_connect(
+        f"/stream?call_id={call_id}", headers={"Authorization": f"Bearer {TOKEN}"}
+    )
 
 
 def test_unknown_call_id_closes_1008_and_never_calls_back(monkeypatch):
@@ -129,7 +132,7 @@ def test_unknown_call_id_closes_1008_and_never_calls_back(monkeypatch):
     monkeypatch.setattr(callback, "post_result", fake_post)
     client = TestClient(app_with(make_settings(), brain=QuoteBrain()))
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect(ws_url(call_id="ghost")) as ws:
+        with connect(client, call_id="ghost") as ws:
             ws.send_text(json.dumps(start_event()))
             ws.receive_text()
     assert exc.value.code == 1008
@@ -165,7 +168,29 @@ def test_wrong_token_closes_1008_without_a_session(monkeypatch):
     add_job(app.state.store)
     client = TestClient(app)
     with pytest.raises(WebSocketDisconnect) as exc:
-        with client.websocket_connect(ws_url(token="not-the-token")) as ws:
+        with client.websocket_connect(
+            "/stream?call_id=call-1", headers={"Authorization": "Bearer not-the-token"}
+        ) as ws:
+            ws.receive_text()
+    assert exc.value.code == 1008
+    assert sent == []
+    assert not app.state.store.done["call-1"].is_set()
+
+
+def test_token_via_query_param_is_rejected(monkeypatch):
+    # The query string lands in access logs, so the master token must never ride there.
+    sent = []
+
+    async def fake_post(url, token, body):
+        sent.append(body)
+
+    monkeypatch.setattr(callback, "post_result", fake_post)
+    app = app_with(make_settings(), brain=QuoteBrain())
+    add_job(app.state.store)
+    client = TestClient(app)
+    with pytest.raises(WebSocketDisconnect) as exc:
+        with client.websocket_connect(f"/stream?call_id=call-1&token={TOKEN}") as ws:
+            ws.send_text(json.dumps(start_event()))
             ws.receive_text()
     assert exc.value.code == 1008
     assert sent == []
@@ -212,11 +237,11 @@ def test_second_concurrent_stream_for_same_call_is_rejected_and_result_posts_onc
     app = app_with(make_settings(), brain=QuoteBrain(), stt=ShopStream)
     add_job(app.state.store)
     client = TestClient(app)
-    with client.websocket_connect(ws_url()) as ws1:
+    with connect(client) as ws1:
         ws1.send_text(json.dumps(start_event()))
         until(ws1, "mark")  # session A claimed the job and greeted
         with pytest.raises(WebSocketDisconnect) as exc:
-            with client.websocket_connect(ws_url()) as ws2:  # same call_id, concurrent
+            with connect(client) as ws2:  # same call_id, concurrent
                 ws2.send_text(json.dumps(start_event()))
                 ws2.receive_text()
         assert exc.value.code == 1008
@@ -238,7 +263,7 @@ def test_bare_connect_without_start_does_not_finalize_or_finish(monkeypatch):
     store = app.state.store
     add_job(store)
     client = TestClient(app)
-    with client.websocket_connect(ws_url()):  # connect, never send start
+    with connect(client):  # connect, never send start
         pass
     assert sent == []
     assert not store.done["call-1"].is_set()  # a non-claimed job never releases the worker
@@ -255,7 +280,7 @@ def test_quoted_call_posts_exactly_one_result_with_breakdown(monkeypatch):
     app = app_with(make_settings(), brain=QuoteBrain(), stt=ShopStream)
     add_job(app.state.store)
     client = TestClient(app)
-    with client.websocket_connect(ws_url()) as ws:
+    with connect(client) as ws:
         ws.send_text(json.dumps(start_event()))
         until(ws, "mark")  # greeting -> turn-0
         ws.send_text(json.dumps({"event": "mark", "mark": {"name": "turn-0"}}))
@@ -284,7 +309,7 @@ def test_disconnect_mid_call_posts_exactly_one_terminal_result(monkeypatch):
     app = app_with(make_settings(), brain=QuoteBrain())
     add_job(app.state.store)
     client = TestClient(app)
-    with client.websocket_connect(ws_url()) as ws:
+    with connect(client) as ws:
         ws.send_text(json.dumps(start_event()))
         until(ws, "mark")  # greeting out; then drop the socket without a stop frame
     assert len(sent) == 1
@@ -300,7 +325,7 @@ def test_voicemail_is_reported_as_no_answer(monkeypatch):
     app = app_with(make_settings(), brain=QuoteBrain(), stt=VoicemailStream)
     add_job(app.state.store)
     client = TestClient(app)
-    with client.websocket_connect(ws_url()) as ws:
+    with connect(client) as ws:
         ws.send_text(json.dumps(start_event()))
         until(ws, "mark")
         ws.send_text(json.dumps({"event": "mark", "mark": {"name": "turn-0"}}))

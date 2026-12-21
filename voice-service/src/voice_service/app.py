@@ -141,12 +141,13 @@ def create_app(
 
 
 def _authorized(ws: WebSocket, settings: Settings) -> bool:
-    """The shared VOICE_SERVICE_TOKEN, from `Authorization: Bearer <token>` or `?token=`."""
+    """The shared VOICE_SERVICE_TOKEN, from the `Authorization: Bearer <token>` header only.
+    No `?token=` query fallback: the query string leaks into access logs."""
     expected = settings.voice_service_token
     if not expected:
         return False
     auth = ws.headers.get("authorization", "")
-    presented = auth[7:] if auth[:7].lower() == "bearer " else ws.query_params.get("token", "")
+    presented = auth[7:] if auth[:7].lower() == "bearer " else ""
     return hmac.compare_digest(presented.encode(), expected.encode())
 
 
