@@ -12,8 +12,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import (APIRouter, BackgroundTasks, Depends, HTTPException, Query,
-                     Request, UploadFile, status)
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -589,7 +588,7 @@ class GetQuotesIn(BaseModel):
 
 
 @router.post("/{wo_id}/get-quotes")
-def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn, request: Request,
+def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn,
                _flag: None = Depends(_require_shop_calls_enabled),
                user: User = Depends(fleet_user), db: Session = Depends(get_db)):
     """Start AI shop-calling: find nearby shops, call them, collect ranked quotes.
@@ -608,7 +607,13 @@ def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn, request: Request,
                     note="Finding shops (AI quotes)")
     db.commit()
     if settings.shop_call_engine == "ringcentral":
-        callback_base = settings.public_api_base or str(request.base_url).rstrip("/")
+        # The callback URL must come from trusted config, never the request Host
+        # header (spoofable → the voice-service would POST results + bearer token
+        # to an attacker). Fail closed when it isn't configured.
+        callback_base = settings.public_api_base
+        if not callback_base:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "Shop-calling is not fully configured")
         summary = dispatch_quote_calls(db, wo.id, callback_base=callback_base)
     else:
         summary = run_quote_calls(db, wo.id)

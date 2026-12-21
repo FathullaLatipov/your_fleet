@@ -16,7 +16,7 @@ import secrets
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, UploadFile, status
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -100,7 +100,7 @@ def _sys_event(db: Session, wo: WorkOrder, note: str,
 
 
 @router.post("/{call_id}/result")
-def post_result(call_id: uuid.UUID, body: ShopCallResultIn, request: Request,
+def post_result(call_id: uuid.UUID, body: ShopCallResultIn,
                 _flag: None = Depends(_require_enabled),
                 _auth: None = Depends(_require_voice_auth),
                 db: Session = Depends(get_db)):
@@ -179,10 +179,10 @@ def post_result(call_id: uuid.UUID, body: ShopCallResultIn, request: Request,
             pass
 
     # Completion: when this was the last in-flight call, run the empty-path
-    # fallback (radius-expand once, else manual list). callback_base is this
-    # API's own public base, so an expansion's new calls post back here too.
-    callback_base = str(request.base_url).rstrip("/")
-    on_call_settled(db, call.work_order_id, callback_base=callback_base)
+    # fallback (radius-expand once, else manual list). The callback base for any
+    # new calls must come from trusted config (never the request Host header).
+    on_call_settled(db, call.work_order_id,
+                    callback_base=get_settings().public_api_base)
     return {"ok": True, "status": call.status.value}
 
 

@@ -857,7 +857,8 @@ def test_dialable_allowlist_and_hours():
 def test_get_quotes_ringcentral_dispatches_not_inline(client, db, monkeypatch):
     from app.models import WorkOrderCall, WorkOrderCallStatus, WorkOrderQuote
     from app.services.shop_calling import orchestrator
-    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t")
+    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t",
+            public_api_base="https://api.example.com")
     cap = _CaptureDispatch()
     monkeypatch.setattr(orchestrator, "dispatch_call", cap)
     _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7101")
@@ -901,7 +902,8 @@ def test_allowlist_blocks_non_listed_number(db, monkeypatch):
 
 def test_relap_while_batch_live_is_noop(client, db, monkeypatch):
     from app.services.shop_calling import orchestrator
-    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t")
+    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t",
+            public_api_base="https://api.example.com")
     cap = _CaptureDispatch()
     monkeypatch.setattr(orchestrator, "dispatch_call", cap)
     _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7105")
@@ -936,3 +938,21 @@ def test_tg_find_shops_ringcentral_dispatches(db, monkeypatch):
     rows = db.query(WorkOrderCall).filter_by(work_order_id=wo.id).all()
     assert {r.status for r in rows} == {WorkOrderCallStatus.QUEUED}
     assert len(fake.sent) >= 1  # a "calling shops" note was posted
+
+
+def test_get_quotes_ringcentral_fails_closed_without_public_api_base(client, db, monkeypatch):
+    """Security: the result-callback URL must come from trusted config, never
+    from the request Host header (spoofable -> token exfiltration). With no
+    public_api_base set, the ringcentral path must fail closed and not dispatch."""
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t")
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7201")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    r = client.post(f"{BASE}/{wo.id}/get-quotes",
+                    headers={**h, "Host": "evil.example.com"},
+                    json={"call_type": "roadside"})
+    assert r.status_code == 503
+    assert len(cap.calls) == 0

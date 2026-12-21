@@ -727,7 +727,11 @@ def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
     # Real engine: dispatch async calls; quotes arrive later via the result
     # callback and are pushed here progressively. Post a "calling" note now.
     if get_settings().shop_call_engine == "ringcentral":
-        dispatch_quote_calls(db, wo.id, callback_base=get_settings().public_api_base)
+        callback_base = get_settings().public_api_base
+        if not callback_base:  # fail closed — never dial without a trusted callback URL
+            client.send_message(chat_id, "Shop-calling isn't fully set up yet. Try later.")
+            return
+        dispatch_quote_calls(db, wo.id, callback_base=callback_base)
         client.send_message(
             chat_id,
             f"📞 Calling shops for WO-{wo.wo_number} now — I'll post quotes here as they come in.")
