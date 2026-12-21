@@ -404,6 +404,30 @@ def test_dispatch_creates_queued_rows_and_posts_one_job_per_candidate(db, monkey
                for c in cap.calls)
 
 
+def test_dispatch_context_includes_carrier_name_from_owner(db, monkeypatch):
+    from app.models import User
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    wo = _make_wo(db)
+    owner = db.get(User, wo.owner_user_id)
+    owner.carrier_name = "Acme Logistics"
+    db.commit()
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert cap.calls[0]["context"]["carrier_name"] == "Acme Logistics"
+
+
+def test_dispatch_context_carrier_name_falls_back_to_full_name(db, monkeypatch):
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    wo = _make_wo(db)  # owner has carrier_name=None, full_name="Owner"
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert cap.calls[0]["context"]["carrier_name"] == "Owner"
+
+
 def test_dispatch_skips_businesses_already_called(db, monkeypatch):
     from app.models import WorkOrderCall, WorkOrderCallStatus
     from app.services.shop_calling import orchestrator

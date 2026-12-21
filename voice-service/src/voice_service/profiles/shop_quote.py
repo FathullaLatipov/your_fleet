@@ -88,7 +88,11 @@ SHOP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
-def opening_line(carrier_name: str) -> str:
+FALLBACK_CARRIER = "the carrier"
+
+
+def opening_line(carrier_name: str | None) -> str:
+    carrier_name = carrier_name or FALLBACK_CARRIER
     return (
         f"Hi, this is an automated assistant calling for {carrier_name} about a truck "
         "repair quote. This call is recorded. Do you have a minute to give me a price "
@@ -160,10 +164,10 @@ def build_shop_brain(
     settings: Settings, context: dict[str, Any], *, today: str | None = None
 ) -> ClaudeBrain:
     system = shop_system_prompt(
-        context["carrier_name"],
-        context["service_type"],
-        context["description"],
-        context["ai_analysis"],
+        context.get("carrier_name") or FALLBACK_CARRIER,
+        context.get("service_type") or "",
+        context.get("description") or "",
+        context.get("ai_analysis") or "",
         context.get("questions"),
     )
     return build_brain(settings, tools=SHOP_TOOLS, system=system, today=today)  # type: ignore[return-value]

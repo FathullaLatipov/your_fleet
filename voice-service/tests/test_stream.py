@@ -336,6 +336,60 @@ def test_voicemail_is_reported_as_no_answer(monkeypatch):
     assert "breakdown" not in sent[0] and "total_cents" not in sent[0]
 
 
+def test_context_without_carrier_name_still_runs_and_posts_one_result(monkeypatch):
+    sent = []
+
+    async def fake_post(url, token, body):
+        sent.append(body)
+
+    monkeypatch.setattr(callback, "post_result", fake_post)
+    app = app_with(make_settings(), brain=QuoteBrain())
+    store = app.state.store
+    add_job(store)
+    store.jobs["call-1"].context.pop("carrier_name")
+    client = TestClient(app)
+    with connect(client) as ws:
+        ws.send_text(json.dumps(start_event()))
+        until(ws, "mark")
+        ws.send_text(json.dumps({"event": "stop"}))
+    assert "the carrier" in FakeTTS.texts[0]
+    assert len(sent) == 1
+    assert store.done["call-1"].is_set()
+
+
+def test_build_shop_brain_tolerates_empty_context():
+    from voice_service.profiles.shop_quote import build_shop_brain
+
+    build_shop_brain(make_settings(), {})  # must not raise
+
+
+def test_session_construction_failure_posts_one_failed_result_and_releases_worker(monkeypatch):
+    sent = []
+
+    async def fake_post(url, token, body):
+        sent.append(body)
+
+    monkeypatch.setattr(callback, "post_result", fake_post)
+
+    def boom(*a, **kw):
+        raise RuntimeError("brain init exploded")
+
+    monkeypatch.setattr("voice_service.app.build_shop_brain", boom)
+    app = app_with(make_settings(), brain=QuoteBrain())
+    store = app.state.store
+    add_job(store)
+    client = TestClient(app)
+    with connect(client) as ws:
+        ws.send_text(json.dumps(start_event()))
+        try:
+            ws.receive_text()
+        except Exception:
+            pass
+    assert len(sent) == 1
+    assert sent[0]["outcome"] == "failed"
+    assert store.done["call-1"].is_set()
+
+
 async def test_worker_blocks_until_the_session_finalizes(monkeypatch):
     store = JobStore()
     add_job(store)

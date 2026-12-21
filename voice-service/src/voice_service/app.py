@@ -115,15 +115,17 @@ def create_app(
                     log.warning("recording tap failed call_id=%s", call_id)
             await ws.send_text(json.dumps(event))
 
+        claimed = False
         try:
             while True:
                 msg = json.loads(await ws.receive_text())
-                if msg.get("event") == "start" and phone is None:
+                if msg.get("event") == "start" and not claimed:
                     # Authorize the stream: a known in-flight job, claimed atomically so a
                     # second concurrent /stream for the same call cannot run a session too.
                     if not store.claim(call_id):
                         await ws.close(code=1008)
                         return
+                    claimed = True
                     job = store.jobs[call_id]
                     recorder = Recorder(call_id, job.record, settings.recordings_dir)
                     phone = call_factory(
@@ -132,7 +134,7 @@ def create_app(
                         hang_up=None,
                         brain=build_shop_brain(settings, job.context),
                         recording_notice=True,
-                        greeting=opening_line(job.context["carrier_name"]),
+                        greeting=opening_line(job.context.get("carrier_name")),
                     )
                 if phone is None:
                     continue
@@ -146,13 +148,28 @@ def create_app(
                     break
         except WebSocketDisconnect:
             pass
+        except Exception:
+            if not claimed:
+                raise
+            # Claimed but the session failed to build/run: fall through to the finally,
+            # which still posts exactly one terminal result and releases the worker.
+            log.exception("session failed call_id=%s", call_id)
+            try:
+                await ws.close(code=1011)  # tell the edge to drop the call
+            except Exception:
+                pass
         finally:
-            # Only the claiming session (it built `phone`) finalizes and releases the
-            # worker; mark_finalized gates the result POST to exactly once.
-            if phone is not None:
+            # Only the claiming session finalizes and releases the worker; mark_finalized
+            # gates the result POST to exactly once.
+            if claimed:
                 try:
                     if store.mark_finalized(call_id):
-                        await _finalize(settings, job, phone, recorder)
+                        if phone is not None:
+                            await _finalize(settings, job, phone, recorder)
+                        else:  # construction failed: no session to close, report `failed`
+                            await _post_failed(settings, job, recorder)
+                except Exception:
+                    log.exception("finalize failed call_id=%s", call_id)
                 finally:
                     store.finish(call_id)  # always release the sequential worker
 
@@ -168,6 +185,24 @@ def _authorized(ws: WebSocket, settings: Settings) -> bool:
     auth = ws.headers.get("authorization", "")
     presented = auth[7:] if auth[:7].lower() == "bearer " else ""
     return hmac.compare_digest(presented.encode(), expected.encode())
+
+
+async def _post_failed(settings: Settings, job: Job, recorder: Recorder | None) -> None:
+    """Terminal `failed` result for a call whose session could not be built."""
+    if recorder is not None:
+        try:
+            recorder.finalize(False)  # never keep audio for a failed call
+        except Exception:
+            log.error("recording finalize failed call_id=%s", job.call_id)
+    body = {
+        "outcome": "failed",
+        "transcript": [],
+        "costs": {"llm_usd": 0.0, "tts_chars": 0, "stt_usd": 0.0},
+    }
+    try:
+        await callback.post_result(job.callback_url, settings.voice_service_token, body)
+    except Exception:
+        log.error("result callback failed call_id=%s", job.call_id)
 
 
 async def _finalize(

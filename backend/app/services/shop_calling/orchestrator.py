@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.models import (
     Business,
+    User,
     WorkOrder,
     WorkOrderCall,
     WorkOrderCallStatus,
@@ -159,7 +160,7 @@ def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
 
 # ------------------------------------------------- Phase 2: async (real) dialing
 
-def _build_call_context(wo: WorkOrder, cand) -> dict:
+def _build_call_context(db: Session, wo: WorkOrder, cand) -> dict:
     """The context the voice-service hands to Claude for this call. `questions`
     comes from the Gemini triage when present (None-safe), else empty."""
     questions: list = []
@@ -168,7 +169,11 @@ def _build_call_context(wo: WorkOrder, cand) -> dict:
         if isinstance(q, list):
             questions = q
     svc = wo.service_type.value if hasattr(wo.service_type, "value") else str(wo.service_type)
+    owner = db.get(User, wo.owner_user_id)
+    carrier_name = ((owner.carrier_name or owner.full_name or "").strip() or None
+                    if owner else None)
     return {
+        "carrier_name": carrier_name,
         "service_type": svc,
         "description": wo.description,
         "ai_analysis": wo.ai_analysis,
@@ -232,7 +237,7 @@ def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
         callback_url = f"{base}/api/internal/shop-calls/{call.id}/result"
         try:
             dispatch_call(call_id=str(call.id), phone=cand.phone,
-                          context=_build_call_context(wo, cand),
+                          context=_build_call_context(db, wo, cand),
                           callback_url=callback_url, settings=settings)
             dispatched += 1
         except VoiceDispatchError:
