@@ -113,8 +113,8 @@ export function DateRangePicker({ from, to, max, onChange }: {
               const inRange = !!lo && !!hi && day >= lo && day <= hi;
               const isEnd = inRange && (day === lo || day === hi);
               const cls = disabled ? "text-faint/50 cursor-not-allowed"
-                : isEnd ? "bg-pine text-white font-semibold"
-                : inRange ? "bg-pine-wash text-pine"
+                : isEnd ? "bg-blue-600 text-white font-semibold"
+                : inRange ? "bg-blue-100 text-blue-900"
                 : "text-ink hover:bg-mist";
               const round = !inRange ? "rounded-md"
                 : `${day === lo ? "rounded-l-md" : ""} ${day === hi ? "rounded-r-md" : ""}`;
