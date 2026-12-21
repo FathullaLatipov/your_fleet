@@ -10961,94 +10961,6 @@
   "source_kind": "brand_locator"
  },
  {
-  "group": "Construction Machinery Industrial",
-  "brands": [
-   "Mack"
-  ],
-  "name": "Construction Machinery Industrial, LLC - Anchorage",
-  "address": "5400 Homer Dr",
-  "address_full": "5400 Homer Dr, Anchorage, AK 99518-1441",
-  "city": "Anchorage",
-  "state": "AK",
-  "zip": "99518-1441",
-  "phone": "9075633822",
-  "website": "https://www.cmiak.com",
-  "hours": {
-   "mon": [
-    [
-     "07:00",
-     "17:00"
-    ]
-   ],
-   "tue": [
-    [
-     "07:00",
-     "17:00"
-    ]
-   ],
-   "wed": [
-    [
-     "07:00",
-     "17:00"
-    ]
-   ],
-   "thu": [
-    [
-     "07:00",
-     "17:00"
-    ]
-   ],
-   "fri": [
-    [
-     "07:00",
-     "17:00"
-    ]
-   ]
-  },
-  "lat": 61.172243,
-  "lng": -149.859599,
-  "source": "https://www.macktrucks.com/find-a-dealer/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Construction Machinery Industrial",
-  "brands": [
-   "Mack"
-  ],
-  "name": "Construction Machinery Industrial, LLC - Fairbanks",
-  "address": "2615 20th Ave",
-  "address_full": "2615 20th Ave, Fairbanks, AK 99709-5213",
-  "city": "Fairbanks",
-  "state": "AK",
-  "zip": "99709-5213",
-  "phone": "9074559600",
-  "website": "https://www.macktrucks.com/find-a-dealer/",
-  "hours": null,
-  "lat": 64.82935,
-  "lng": -147.782853,
-  "source": "https://www.macktrucks.com/find-a-dealer/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Construction Machinery Industrial",
-  "brands": [
-   "Mack"
-  ],
-  "name": "Construction Machinery Industrial, LLC - Juneau",
-  "address": "5302 Commercial Blvd",
-  "address_full": "5302 Commercial Blvd, Juneau, AK 99801-7214",
-  "city": "Juneau",
-  "state": "AK",
-  "zip": "99801-7214",
-  "phone": "9077804030",
-  "website": "https://www.macktrucks.com/find-a-dealer/",
-  "hours": null,
-  "lat": 58.357305,
-  "lng": -134.483071,
-  "source": "https://www.macktrucks.com/find-a-dealer/",
-  "source_kind": "brand_locator"
- },
- {
   "group": "Conway Beam Truck Group",
   "brands": [
    "Mack",
@@ -17717,63 +17629,6 @@
   "source_kind": "brand_locator"
  },
  {
-  "group": "Freightliner of Alaska",
-  "brands": [
-   "Freightliner",
-   "Western Star"
-  ],
-  "name": "Freightliner of Alaska",
-  "address": "222 W. 92nd Ave.",
-  "address_full": "222 W. 92nd Ave., Anchorage, AK 99515",
-  "city": "Anchorage",
-  "state": "AK",
-  "zip": "99515",
-  "phone": "(907)563-3238",
-  "website": "https://www.freightlinernorthwest.com",
-  "hours": {
-   "mon": [
-    [
-     "07:00",
-     "23:00"
-    ]
-   ],
-   "tue": [
-    [
-     "07:00",
-     "23:00"
-    ]
-   ],
-   "wed": [
-    [
-     "07:00",
-     "23:00"
-    ]
-   ],
-   "thu": [
-    [
-     "07:00",
-     "23:00"
-    ]
-   ],
-   "fri": [
-    [
-     "07:00",
-     "23:00"
-    ]
-   ],
-   "sat": [
-    [
-     "07:30",
-     "16:00"
-    ]
-   ]
-  },
-  "lat": 61.1356,
-  "lng": -149.832,
-  "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
   "group": "Freightliner of Augusta",
   "brands": [
    "Freightliner",
@@ -18207,57 +18062,6 @@
   },
   "lat": 41.7795,
   "lng": -73.1189,
-  "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Freightliner of Hawaii",
-  "brands": [
-   "Freightliner",
-   "Western Star"
-  ],
-  "name": "Freightliner of Hawaii",
-  "address": "91-265 Kalaeloa Blvd.",
-  "address_full": "91-265 Kalaeloa Blvd., Kapolei, HI 96707",
-  "city": "Kapolei",
-  "state": "HI",
-  "zip": "96707",
-  "phone": "(808)682-4315",
-  "website": "https://www.freightlinerofhawaii.com",
-  "hours": {
-   "mon": [
-    [
-     "08:00",
-     "16:00"
-    ]
-   ],
-   "tue": [
-    [
-     "08:00",
-     "16:00"
-    ]
-   ],
-   "wed": [
-    [
-     "08:00",
-     "16:00"
-    ]
-   ],
-   "thu": [
-    [
-     "08:00",
-     "16:00"
-    ]
-   ],
-   "fri": [
-    [
-     "08:00",
-     "16:00"
-    ]
-   ]
-  },
-  "lat": 21.3307,
-  "lng": -158.083,
   "source": "https://www.freightliner.com/dealer-search/",
   "source_kind": "brand_locator"
  },
@@ -21043,77 +20847,6 @@
   "lat": 41.4219,
   "lng": -81.5797,
   "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Hawaii Truck Parts, Sales and Service",
-  "brands": [
-   "Mack",
-   "Volvo"
-  ],
-  "name": "Hawaii Truck Parts, Sales and Service, LLC - Kapolei",
-  "address": "2291 Lauwiliwili St",
-  "address_full": "2291 Lauwiliwili St, Kapolei, HI 96707-3912",
-  "city": "Kapolei",
-  "state": "HI",
-  "zip": "96707-3912",
-  "phone": "8086826109",
-  "website": "https://hawaiitruckpartssalesandservices.com",
-  "hours": {
-   "mon": [
-    [
-     "07:30",
-     "17:00"
-    ]
-   ],
-   "tue": [
-    [
-     "07:30",
-     "17:00"
-    ]
-   ],
-   "wed": [
-    [
-     "07:30",
-     "17:00"
-    ]
-   ],
-   "thu": [
-    [
-     "07:30",
-     "17:00"
-    ]
-   ],
-   "fri": [
-    [
-     "07:30",
-     "17:00"
-    ]
-   ]
-  },
-  "lat": 21.315171,
-  "lng": -158.117925,
-  "source": "https://www.volvotrucks.us/find-a-dealer/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Hawaii Truck Parts, Sales and Service",
-  "brands": [
-   "Mack",
-   "Volvo"
-  ],
-  "name": "Hawaii Truck Parts, Sales and Service, LLC - Lihue",
-  "address": "1821 Leleiona St",
-  "address_full": "1821 Leleiona St, Lihue, HI 96766-9027",
-  "city": "Lihue",
-  "state": "HI",
-  "zip": "96766-9027",
-  "phone": "8089553415",
-  "website": "https://www.volvotrucks.us/find-a-dealer/",
-  "hours": null,
-  "lat": 21.963888,
-  "lng": -159.395678,
-  "source": "https://www.volvotrucks.us/find-a-dealer/",
   "source_kind": "brand_locator"
  },
  {
@@ -24492,44 +24225,6 @@
   "lat": 38.3195,
   "lng": -85.749,
   "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Kenworth Hawaii",
-  "brands": [
-   "Kenworth"
-  ],
-  "name": "Kenworth Hawaii - Hilo",
-  "address": "110 Holomua St",
-  "address_full": "110 Holomua St, Hilo, HI 96720",
-  "city": "Hilo",
-  "state": "HI",
-  "zip": "96720",
-  "phone": "(808) 961-3388",
-  "website": "https://www.kenworth.com/dealers/",
-  "hours": null,
-  "lat": 19.702574,
-  "lng": -155.06662,
-  "source": "https://www.kenworth.com/dealers/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Kenworth Hawaii",
-  "brands": [
-   "Kenworth"
-  ],
-  "name": "Kenworth Hawaii - Kona",
-  "address": "74-567 Honokohau St",
-  "address_full": "74-567 Honokohau St, Kailua-Kona, HI 96740",
-  "city": "Kailua-Kona",
-  "state": "HI",
-  "zip": "96740",
-  "phone": "(808) 327-0117",
-  "website": "https://www.kenworth.com/dealers/",
-  "hours": null,
-  "lat": 19.675243,
-  "lng": -156.011609,
-  "source": "https://www.kenworth.com/dealers/",
   "source_kind": "brand_locator"
  },
  {
@@ -40002,44 +39697,6 @@
   "lat": 25.8104,
   "lng": -80.3145,
   "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Papé Kenworth",
-  "brands": [
-   "Kenworth"
-  ],
-  "name": "Papé Kenworth – Anchorage",
-  "address": "2838 Porcupine Drive",
-  "address_full": "2838 Porcupine Drive, Anchorage, AK 99501",
-  "city": "Anchorage",
-  "state": "AK",
-  "zip": "99501",
-  "phone": "(907) 279-0602",
-  "website": "https://www.kenworth.com/dealers/",
-  "hours": null,
-  "lat": 61.22206,
-  "lng": -149.82748,
-  "source": "https://www.kenworth.com/dealers/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Papé Kenworth",
-  "brands": [
-   "Kenworth"
-  ],
-  "name": "Papé Kenworth – Fairbanks",
-  "address": "2262 Van Horn Road",
-  "address_full": "2262 Van Horn Road, Fairbanks, AK 99701",
-  "city": "Fairbanks",
-  "state": "AK",
-  "zip": "99701",
-  "phone": "(907) 455-9900",
-  "website": "https://www.kenworth.com/dealers/",
-  "hours": null,
-  "lat": 64.813392,
-  "lng": -147.774006,
-  "source": "https://www.kenworth.com/dealers/",
   "source_kind": "brand_locator"
  },
  {
@@ -69503,56 +69160,6 @@
   "source_kind": "dealer_site"
  },
  {
-  "group": "Volvo Trucks Alaska",
-  "brands": [
-   "Volvo"
-  ],
-  "name": "Volvo Trucks Alaska",
-  "address": "3458 Truck St",
-  "address_full": "3458 Truck St, Fairbanks, AK 99709-5403",
-  "city": "Fairbanks",
-  "state": "AK",
-  "zip": "99709-5403",
-  "phone": "9074525053",
-  "website": "https://www.deltaindustrial.com",
-  "hours": {
-   "mon": [
-    [
-     "07:00",
-     "16:00"
-    ]
-   ],
-   "tue": [
-    [
-     "07:00",
-     "16:00"
-    ]
-   ],
-   "wed": [
-    [
-     "07:00",
-     "16:00"
-    ]
-   ],
-   "thu": [
-    [
-     "07:00",
-     "16:00"
-    ]
-   ],
-   "fri": [
-    [
-     "07:00",
-     "16:00"
-    ]
-   ]
-  },
-  "lat": 64.814039,
-  "lng": -147.791187,
-  "source": "https://www.volvotrucks.us/find-a-dealer/",
-  "source_kind": "brand_locator"
- },
- {
   "group": "Volvo Trucks of Texas",
   "brands": [
    "Volvo"
@@ -70352,57 +69959,6 @@
   },
   "lat": 40.9463,
   "lng": -73.8801,
-  "source": "https://www.freightliner.com/dealer-search/",
-  "source_kind": "brand_locator"
- },
- {
-  "group": "Western Star",
-  "brands": [
-   "Freightliner",
-   "Western Star"
-  ],
-  "name": "Western Star Alaska",
-  "address": "3299 Lathrop Street",
-  "address_full": "3299 Lathrop Street, Fairbanks, AK 99701",
-  "city": "Fairbanks",
-  "state": "AK",
-  "zip": "99701",
-  "phone": "(907)451-0033",
-  "website": "https://www.trailercraft.com",
-  "hours": {
-   "mon": [
-    [
-     "08:00",
-     "17:00"
-    ]
-   ],
-   "tue": [
-    [
-     "08:00",
-     "17:00"
-    ]
-   ],
-   "wed": [
-    [
-     "08:00",
-     "17:00"
-    ]
-   ],
-   "thu": [
-    [
-     "08:00",
-     "17:00"
-    ]
-   ],
-   "fri": [
-    [
-     "08:00",
-     "17:00"
-    ]
-   ]
-  },
-  "lat": 64.8354,
-  "lng": -147.706,
   "source": "https://www.freightliner.com/dealer-search/",
   "source_kind": "brand_locator"
  },
