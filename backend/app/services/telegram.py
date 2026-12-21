@@ -670,6 +670,18 @@ def notify_tg_shop_assigned(chat_id, wo_number, shop_name, business_id=None) -> 
         pass
 
 
+def _authz_wo_chat(db: Session, wo, chat_id: int) -> bool:
+    """A chat may act on a work order only if the order originated from that chat
+    AND the chat is still linked to the order's carrier. A relink to a different
+    carrier (or an unlinked chat) revokes access even if tg_chat_id still matches."""
+    if wo is None or wo.tg_chat_id != chat_id:
+        return False
+    link = db.execute(
+        select(TelegramLink).where(TelegramLink.chat_id == chat_id)
+    ).scalar_one_or_none()
+    return link is not None and link.owner_user_id == wo.owner_user_id
+
+
 def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
                    client: TelegramClient) -> None:
     """Driver tapped "Find shops (AI quotes)": run the AI shop-calling for this
@@ -678,14 +690,25 @@ def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
     foreign chat is ignored."""
     if not get_settings().shop_call_enabled:
         return
-    from app.models import WorkOrder, WorkOrderQuote
+    from app.models import WorkOrder, WorkOrderEvent, WorkOrderQuote, WorkOrderStatus
     from app.services.shop_calling.orchestrator import run_quote_calls
     try:
         wo = db.get(WorkOrder, uuid.UUID(wo_id_str))
     except (ValueError, TypeError):
         return
-    if wo is None or wo.tg_chat_id != chat_id:
+    if not _authz_wo_chat(db, wo, chat_id):
         return
+    # Mirror the web get-quotes gate: only open / looking_for_shop may dial, and
+    # an OPEN order moves to looking_for_shop first (so the first quote can land
+    # it on quote_received). Repeated taps are safe — run_quote_calls is idempotent.
+    if wo.status not in (WorkOrderStatus.OPEN, WorkOrderStatus.LOOKING_FOR_SHOP):
+        return
+    if wo.status == WorkOrderStatus.OPEN:
+        db.add(WorkOrderEvent(
+            work_order_id=wo.id, actor_id=None, from_status=wo.status.value,
+            to_status=WorkOrderStatus.LOOKING_FOR_SHOP.value, note="Finding shops (AI quotes)"))
+        wo.status = WorkOrderStatus.LOOKING_FOR_SHOP
+        db.commit()
     summary = run_quote_calls(db, wo.id, notify=False)
     if summary.unresolved_location:
         client.send_message(chat_id,
@@ -716,7 +739,7 @@ def _cb_accept_quote(db: Session, chat_id: int, quote_id_str: str,
     if quote is None:
         return
     wo = db.get(WorkOrder, quote.work_order_id)
-    if wo is None or wo.tg_chat_id != chat_id:
+    if not _authz_wo_chat(db, wo, chat_id):
         return
     if wo.status != WorkOrderStatus.QUOTE_RECEIVED:
         client.send_message(chat_id,

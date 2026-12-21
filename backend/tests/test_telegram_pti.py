@@ -401,6 +401,52 @@ class TestShopCallTelegram:
         db.refresh(wo)
         assert wo.status == WorkOrderStatus.QUOTE_RECEIVED  # untouched
 
+    def test_getquotes_on_open_wo_transitions_to_quote_received(self, client, db, monkeypatch):
+        # A Telegram-created WO starts OPEN; getquotes must move it through
+        # looking_for_shop so the first quote lands it on quote_received.
+        from app.models import WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq7@example.com")
+        db.add(TelegramLink(chat_id=8007, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9701")
+        wo = _wo_tg(db, u.id, 8007, status=WorkOrderStatus.OPEN)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8007, f"wo:getquotes:{wo.id}"), fc)
+        db.refresh(wo)
+        assert wo.status == WorkOrderStatus.QUOTE_RECEIVED
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
+
+    def test_getquotes_ignored_on_terminal_status(self, client, db, monkeypatch):
+        from app.models import WorkOrderQuote, WorkOrderStatus
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u, _ = fleet_user(client, db, "tgq8@example.com")
+        db.add(TelegramLink(chat_id=8008, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9801")
+        wo = _wo_tg(db, u.id, 8008, status=WorkOrderStatus.APPROVED)
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8008, f"wo:getquotes:{wo.id}"), fc)
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0  # no dialing
+
+    def test_action_rejected_when_chat_relinked_to_other_carrier(self, client, db, monkeypatch):
+        # The chat that created the WO was later relinked to a different carrier;
+        # it must no longer act on the first carrier's order.
+        from app.models import WorkOrderQuote
+        from app.services.shop_calling import orchestrator
+        _enable(monkeypatch)
+        monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+        u1, _ = fleet_user(client, db, "tgq9a@example.com")
+        u2, _ = fleet_user(client, db, "tgq9b@example.com")
+        _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9901")
+        wo = _wo_tg(db, u1.id, 8009)  # owned by carrier 1
+        db.add(TelegramLink(chat_id=8009, owner_user_id=u2.id, driver_name="Rick")); db.commit()  # now carrier 2
+        fc = FakeClient(); states: dict = {}
+        tg.handle_update(db, states, _cb(1, 8009, f"wo:getquotes:{wo.id}"), fc)
+        assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0  # blocked
+
     def test_getquotes_no_answer_posts_numbers(self, client, db, monkeypatch):
         from app.services.shop_calling import orchestrator
         _enable(monkeypatch)
