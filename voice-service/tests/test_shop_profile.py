@@ -1,0 +1,97 @@
+import jsonschema
+import pytest
+
+from voice_service.profiles.shop_quote import (
+    SHOP_TOOLS,
+    build_shop_brain,
+    opening_line,
+    shop_system_prompt,
+)
+
+CTX = {
+    "carrier_name": "Acme Truck Repair",
+    "service_type": "brake repair",
+    "description": "Rear brake pads worn, grinding noise.",
+    "ai_analysis": "Likely pads and rotors on the rear drive axle.",
+    "questions": ["Do you have rotors in stock?"],
+}
+
+FULL_BREAKDOWN = {
+    "parts": [
+        {
+            "name": "Brake pad set",
+            "qty": 2,
+            "unit_price_cents": 18500,
+            "in_stock": True,
+            "delivery_cost_cents": 0,
+            "delivery_eta": "same day",
+        }
+    ],
+    "labor_cents": 30000,
+    "labor_hours": 2.5,
+    "diagnostic_fee_cents": 5000,
+    "shipping_cents": 0,
+    "tax_cents": 3200,
+    "subtotal_cents": 72000,
+    "total_cents": 75200,
+    "eta_minutes": 240,
+    "earliest_service": "tomorrow 8am",
+    "warranty": "12 months parts and labor",
+    "availability_notes": "Bay open after noon",
+    "currency": "USD",
+}
+
+
+def _tool(name):
+    return next(t for t in SHOP_TOOLS if t["name"] == name)
+
+
+def test_record_quote_schema_accepts_full_breakdown():
+    schema = _tool("record_quote")["input_schema"]
+    jsonschema.validate({"breakdown": FULL_BREAKDOWN}, schema)
+
+
+def test_record_quote_schema_rejects_string_total():
+    schema = _tool("record_quote")["input_schema"]
+    bad = {**FULL_BREAKDOWN, "total_cents": "752.00"}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"breakdown": bad}, schema)
+
+
+def test_record_quote_requires_total():
+    schema = _tool("record_quote")["input_schema"]
+    bad = {k: v for k, v in FULL_BREAKDOWN.items() if k != "total_cents"}
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"breakdown": bad}, schema)
+
+
+def test_set_outcome_enum():
+    schema = _tool("set_outcome")["input_schema"]
+    jsonschema.validate({"outcome": "quoted"}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({"outcome": "maybe"}, schema)
+
+
+def test_tools_are_strict():
+    assert all(t["strict"] is True for t in SHOP_TOOLS)
+
+
+def test_opening_line_discloses_ai_and_recording():
+    line = opening_line("Acme")
+    low = line.lower()
+    assert "automated" in low and "assistant" in low
+    assert "recorded" in low
+    assert "Acme" in line
+
+
+def test_system_prompt_weaves_context():
+    prompt = shop_system_prompt(**CTX)
+    for needle in ("Acme Truck Repair", "brake repair", "grinding", "rotors", "record_quote"):
+        assert needle in prompt
+    assert "FleetCore" not in prompt
+
+
+def test_build_shop_brain_has_exact_tools(settings):
+    s = settings.model_copy(update={"anthropic_api_key": "sk-test", "llm_provider": "claude"})
+    brain = build_shop_brain(s, CTX)
+    assert {t["name"] for t in brain._tools} == {"record_quote", "set_outcome", "end_call"}
