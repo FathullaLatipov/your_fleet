@@ -705,7 +705,7 @@ def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
     if not get_settings().shop_call_enabled:
         return
     from app.models import WorkOrder, WorkOrderEvent, WorkOrderQuote, WorkOrderStatus
-    from app.services.shop_calling.orchestrator import run_quote_calls
+    from app.services.shop_calling.orchestrator import dispatch_quote_calls, run_quote_calls
     try:
         wo = db.get(WorkOrder, uuid.UUID(wo_id_str))
     except (ValueError, TypeError):
@@ -714,7 +714,8 @@ def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
         return
     # Mirror the web get-quotes gate: only open / looking_for_shop may dial, and
     # an OPEN order moves to looking_for_shop first (so the first quote can land
-    # it on quote_received). Repeated taps are safe — run_quote_calls is idempotent.
+    # it on quote_received). Repeated taps are safe — the dispatch/inline paths
+    # are idempotent (per-business dedupe / existing-call guard).
     if wo.status not in (WorkOrderStatus.OPEN, WorkOrderStatus.LOOKING_FOR_SHOP):
         return
     if wo.status == WorkOrderStatus.OPEN:
@@ -723,6 +724,14 @@ def _cb_get_quotes(db: Session, chat_id: int, wo_id_str: str,
             to_status=WorkOrderStatus.LOOKING_FOR_SHOP.value, note="Finding shops (AI quotes)"))
         wo.status = WorkOrderStatus.LOOKING_FOR_SHOP
         db.commit()
+    # Real engine: dispatch async calls; quotes arrive later via the result
+    # callback and are pushed here progressively. Post a "calling" note now.
+    if get_settings().shop_call_engine == "ringcentral":
+        dispatch_quote_calls(db, wo.id, callback_base=get_settings().public_api_base)
+        client.send_message(
+            chat_id,
+            f"📞 Calling shops for WO-{wo.wo_number} now — I'll post quotes here as they come in.")
+        return
     summary = run_quote_calls(db, wo.id, notify=False)
     if summary.unresolved_location:
         client.send_message(chat_id,

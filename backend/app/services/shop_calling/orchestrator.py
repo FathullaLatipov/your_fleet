@@ -8,6 +8,7 @@ through the dispatcher helpers that require a User.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, time as dtime
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -178,12 +179,35 @@ def _build_call_context(wo: WorkOrder, cand) -> dict:
 _EXPAND_MARKER = "shop-call: radius expanded"
 
 
+def _dialable(phone: str | None, settings, *, now: datetime | None = None) -> bool:
+    """Whether we may dial this number right now: inside the allowlist (when set)
+    and inside the calling-hours window (when set). Both empty ⇒ always dialable."""
+    allow = settings.shop_call_allowlist_set
+    if allow:
+        cleaned = "".join(ch for ch in (phone or "") if ch.isdigit() or ch == "+")
+        if cleaned not in allow:
+            return False
+    hours = (getattr(settings, "shop_call_calling_hours", "") or "").strip()
+    if hours:
+        now = now or datetime.now()
+        try:
+            start_s, end_s = hours.split("-")
+            sh, sm = (int(x) for x in start_s.split(":"))
+            eh, em = (int(x) for x in end_s.split(":"))
+            if not (dtime(sh, sm) <= now.time() <= dtime(eh, em)):
+                return False
+        except (ValueError, TypeError):
+            pass  # a malformed window never blocks dialing
+    return True
+
+
 def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
                             callback_base: str, settings) -> int:
     """Create a QUEUED WorkOrderCall + POST a job for each candidate whose
-    business has no call row for this work order yet (per-(WO,business) dedupe).
-    A candidate the voice-service refuses is marked FAILED. Returns the count
-    actually dispatched. Caller commits."""
+    business has no call row for this work order yet (per-(WO,business) dedupe)
+    and whose number passes the allowlist/calling-hours gate. A candidate the
+    voice-service refuses is marked FAILED. Returns the count actually
+    dispatched. Caller commits."""
     already = set(db.execute(
         select(WorkOrderCall.business_id).where(WorkOrderCall.work_order_id == wo.id)
     ).scalars().all())
@@ -191,6 +215,8 @@ def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
     dispatched = 0
     for cand in candidates:
         if cand.business_id in already:
+            continue
+        if not _dialable(cand.phone, settings):
             continue
         call = WorkOrderCall(
             work_order_id=wo.id, business_id=cand.business_id, phone=cand.phone,
@@ -221,6 +247,10 @@ def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
     wo = db.get(WorkOrder, wo_id, with_for_update=True)
     if wo is None:
         raise ValueError("work order not found")
+    # A batch is already in flight (QUEUED/DIALING rows) → don't dispatch again.
+    # Serialized by the row lock above, so a double-tap can't both pass this.
+    if outstanding_calls(db, wo.id) > 0:
+        return QuoteRunSummary(called=0, no_quotes=True)
     if not ensure_location(db, wo):
         return QuoteRunSummary(unresolved_location=True)
 

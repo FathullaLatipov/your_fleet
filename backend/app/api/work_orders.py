@@ -12,7 +12,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, status
+from fastapi import (APIRouter, BackgroundTasks, Depends, HTTPException, Query,
+                     Request, UploadFile, status)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
@@ -22,7 +23,7 @@ from app.api.fleet import fleet_user
 from app.config import get_settings
 from app.db import get_db
 from app.services.shop_calling.discovery import ensure_location
-from app.services.shop_calling.orchestrator import run_quote_calls
+from app.services.shop_calling.orchestrator import dispatch_quote_calls, run_quote_calls
 from app.models import (
     Business,
     ExpenseCategory,
@@ -588,11 +589,14 @@ class GetQuotesIn(BaseModel):
 
 
 @router.post("/{wo_id}/get-quotes")
-def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn,
+def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn, request: Request,
                _flag: None = Depends(_require_shop_calls_enabled),
                user: User = Depends(fleet_user), db: Session = Depends(get_db)):
     """Start AI shop-calling: find nearby shops, call them, collect ranked quotes.
-    Runs the mock engine inline (fast); the real engine will use the worker."""
+    The mock engine runs inline (instant). The ringcentral engine dispatches real
+    calls to the voice-service and returns immediately — quotes arrive later via
+    the result callback (web polls GET /quotes; Telegram gets a progressive push)."""
+    settings = get_settings()
     wo = _own_wo(db, user, wo_id)
     _require_status(wo, WorkOrderStatus.OPEN, WorkOrderStatus.LOOKING_FOR_SHOP)
     wo.call_type = body.call_type
@@ -603,10 +607,15 @@ def get_quotes(wo_id: uuid.UUID, body: GetQuotesIn,
         _transition(db, wo, user, WorkOrderStatus.LOOKING_FOR_SHOP,
                     note="Finding shops (AI quotes)")
     db.commit()
-    summary = run_quote_calls(db, wo.id)
+    if settings.shop_call_engine == "ringcentral":
+        callback_base = settings.public_api_base or str(request.base_url).rstrip("/")
+        summary = dispatch_quote_calls(db, wo.id, callback_base=callback_base)
+    else:
+        summary = run_quote_calls(db, wo.id)
     if summary.unresolved_location:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "Add the truck's location before getting quotes")
+    db.refresh(wo)
     return _wo_out(db, wo, detail=True)
 
 

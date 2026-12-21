@@ -834,3 +834,105 @@ def test_recording_upload_rejects_oversize(client, db, monkeypatch):
     r = client.put(f"{RESULT}/{call.id}/recording", headers=_auth(),
                    files={"file": ("rec.wav", _wav_bytes(), "audio/wav")})
     assert r.status_code == 413
+
+
+# ------------------------------------- Phase 2: engine routing + gate (Task 8)
+
+def test_dialable_allowlist_and_hours():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from app.services.shop_calling import orchestrator
+    # allowlist: only listed numbers dialable
+    s = SimpleNamespace(shop_call_allowlist_set={"+16505550001"},
+                        shop_call_calling_hours="")
+    assert orchestrator._dialable("+1 650-555-0001", s) is True
+    assert orchestrator._dialable("(214) 555-9999", s) is False
+    # calling hours: inside window dialable, outside not
+    s2 = SimpleNamespace(shop_call_allowlist_set=set(),
+                         shop_call_calling_hours="08:00-18:00")
+    assert orchestrator._dialable("+16505550001", s2, now=datetime(2026, 12, 22, 10, 0)) is True
+    assert orchestrator._dialable("+16505550001", s2, now=datetime(2026, 12, 22, 3, 0)) is False
+
+
+def test_get_quotes_ringcentral_dispatches_not_inline(client, db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus, WorkOrderQuote
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t")
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7101")
+    _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-7102")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    r = client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert r.status_code == 200, r.text
+    assert len(cap.calls) == 2  # dispatched async
+    rows = db.query(WorkOrderCall).filter_by(work_order_id=wo.id).all()
+    assert {x.status for x in rows} == {WorkOrderCallStatus.QUEUED}
+    assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0  # not inline
+
+
+def test_get_quotes_mock_still_runs_inline(client, db, monkeypatch):
+    from app.models import WorkOrderQuote
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch)  # engine=mock
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7103")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    r = client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert r.status_code == 200, r.text
+    assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1  # inline quote
+
+
+def test_allowlist_blocks_non_listed_number(db, monkeypatch):
+    from app.models import WorkOrderCall
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _enable(monkeypatch, shop_call_engine="ringcentral",
+            shop_call_allowlist="+16505550000")
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7104")
+    wo = _make_wo(db)
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert len(cap.calls) == 0  # phone not in allowlist -> not dialed
+    assert db.query(WorkOrderCall).filter_by(work_order_id=wo.id).count() == 0
+
+
+def test_relap_while_batch_live_is_noop(client, db, monkeypatch):
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch, shop_call_engine="ringcentral", voice_service_token="t")
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7105")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    n1 = len(cap.calls)
+    assert n1 == 1
+    # second tap while the batch is still in flight (QUEUED rows) -> no new dials
+    client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert len(cap.calls) == n1
+
+
+def test_tg_find_shops_ringcentral_dispatches(db, monkeypatch):
+    from app.models import (TelegramLink, WorkOrderCall, WorkOrderCallStatus,
+                            WorkOrderStatus)
+    from app.services import telegram
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch, shop_call_engine="ringcentral",
+            public_api_base="https://api.example.com")
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7106")
+    wo = _make_wo(db, status=WorkOrderStatus.OPEN)
+    wo.tg_chat_id = 9100
+    db.commit()
+    db.add(TelegramLink(chat_id=9100, owner_user_id=wo.owner_user_id, driver_name="R"))
+    db.commit()
+    fake = _FakeTG()
+    telegram._cb_get_quotes(db, 9100, str(wo.id), fake)
+    assert len(cap.calls) == 1  # dispatched async
+    rows = db.query(WorkOrderCall).filter_by(work_order_id=wo.id).all()
+    assert {r.status for r in rows} == {WorkOrderCallStatus.QUEUED}
+    assert len(fake.sent) >= 1  # a "calling shops" note was posted
