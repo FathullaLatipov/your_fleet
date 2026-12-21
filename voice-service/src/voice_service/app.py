@@ -4,13 +4,14 @@ POST /calls     the backend dispatches a call job here (Task 5a).
 WS   /stream?call_id=N   the Node RingCentral edge streams the answered call's audio here
                          as Twilio-shaped frames; PhoneCall runs the STT->Claude->TTS loop,
                          and when it ends the result is POSTed to the job's callback_url
-                         (and the recording PUT, once Task 6 wires a Recorder).
+                         (and the recording PUT when the call was recorded and not declined).
 
 The service is stateless: a single SIP device means one live call at a time, so the dial
 worker (jobs.py) waits for each session to finalize before dialing the next.
 """
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
@@ -24,6 +25,7 @@ from voice_service.config import Settings
 from voice_service.jobs import Job, JobStore, worker
 from voice_service.phone_live import PhoneCall
 from voice_service.profiles.shop_quote import build_shop_brain, opening_line
+from voice_service.recording import Recorder
 from voice_service.result import build_result
 
 log = logging.getLogger(__name__)
@@ -102,7 +104,11 @@ def create_app(
         job: Job | None = None
         phone: PhoneCall | None = None
 
+        recorder: Recorder | None = None
+
         async def send(event: dict) -> None:
+            if recorder is not None and event.get("event") == "media":
+                recorder.feed_outbound(base64.b64decode(event["media"]["payload"]))
             await ws.send_text(json.dumps(event))
 
         try:
@@ -115,6 +121,7 @@ def create_app(
                         await ws.close(code=1008)
                         return
                     job = store.jobs[call_id]
+                    recorder = Recorder(call_id, job.record, settings.recordings_dir)
                     phone = call_factory(
                         call_settings(settings, job.lang),
                         send,
@@ -125,6 +132,12 @@ def create_app(
                     )
                 if phone is None:
                     continue
+                if (
+                    recorder is not None
+                    and msg.get("event") == "media"
+                    and msg["media"].get("track", "inbound") == "inbound"
+                ):
+                    recorder.feed_inbound(base64.b64decode(msg["media"]["payload"]))
                 if not await phone.handle(msg):
                     break
         except WebSocketDisconnect:
@@ -134,7 +147,7 @@ def create_app(
             # worker; mark_finalized gates the result POST to exactly once.
             if phone is not None:
                 if store.mark_finalized(call_id):
-                    await _finalize(settings, job, phone)
+                    await _finalize(settings, job, phone, recorder)
                 store.finish(call_id)
 
     return app
@@ -151,7 +164,9 @@ def _authorized(ws: WebSocket, settings: Settings) -> bool:
     return hmac.compare_digest(presented.encode(), expected.encode())
 
 
-async def _finalize(settings: Settings, job: Job, phone: PhoneCall) -> None:
+async def _finalize(
+    settings: Settings, job: Job, phone: PhoneCall, recorder: Recorder
+) -> None:
     report = await phone.close()
     voicemail = getattr(phone, "voicemail", False)
     answered = not voicemail and any(t.get("who") == "caller" for t in phone.transcript)
@@ -159,14 +174,16 @@ async def _finalize(settings: Settings, job: Job, phone: PhoneCall) -> None:
         phone.actions, phone.transcript, report, answered=answered, voicemail=voicemail
     )
     token = settings.voice_service_token
+    # Consent-on-objection: finalize() deletes the audio and returns None when declined,
+    # so a path here is always one that may be uploaded. Done before the callback so the
+    # file is removed even if the result POST fails.
+    recording_path = recorder.finalize(body["outcome"])
     try:
         await callback.post_result(job.callback_url, token, body)
     except Exception:
         log.error("result callback failed call_id=%s", job.call_id)
         return
-    # Task 6 wires a Recorder onto the session; until then there is no file to upload.
-    recording_path = getattr(phone, "recording_path", None)
-    if recording_path and body["outcome"] != "declined":
+    if recording_path:
         try:
             await callback.put_recording(job.callback_url, token, recording_path)
         except Exception:

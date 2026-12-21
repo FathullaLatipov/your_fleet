@@ -18,6 +18,8 @@ class Settings(BaseSettings):
 
     # Shared bearer for both directions: backend -> /calls and result callback.
     voice_service_token: str = ""
+    # Per-call WAVs are written to <recordings_dir>/<call_id>.wav (deleted on objection).
+    recordings_dir: str = "recordings"
     # Node edge endpoint that places the RingCentral call.
     edge_dial_url: str = ""
     # CALL_LANGUAGE, not LANGUAGE: gettext shells set LANGUAGE (e.g. "en_US:en").
