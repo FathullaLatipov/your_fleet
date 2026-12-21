@@ -418,14 +418,27 @@ def test_dispatch_context_includes_carrier_name_from_owner(db, monkeypatch):
     assert cap.calls[0]["context"]["carrier_name"] == "Acme Logistics"
 
 
-def test_dispatch_context_carrier_name_falls_back_to_full_name(db, monkeypatch):
+def test_dispatch_context_carrier_name_is_none_without_carrier_name_no_pii(db, monkeypatch):
     from app.services.shop_calling import orchestrator
     cap = _CaptureDispatch()
     monkeypatch.setattr(orchestrator, "dispatch_call", cap)
     _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
     wo = _make_wo(db)  # owner has carrier_name=None, full_name="Owner"
     orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
-    assert cap.calls[0]["context"]["carrier_name"] == "Owner"
+    assert cap.calls[0]["context"]["carrier_name"] is None
+
+
+def test_dispatch_context_carrier_name_is_capped_at_60(db, monkeypatch):
+    from app.models import User
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    wo = _make_wo(db)
+    db.get(User, wo.owner_user_id).carrier_name = "X" * 200
+    db.commit()
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert cap.calls[0]["context"]["carrier_name"] == "X" * 60
 
 
 def test_dispatch_skips_businesses_already_called(db, monkeypatch):

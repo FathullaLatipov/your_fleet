@@ -452,3 +452,13 @@ async def test_worker_await_times_out_so_a_dead_call_cannot_wedge_the_queue(monk
     monkeypatch.setattr(edge_client, "dial", fake_dial)
     await asyncio.wait_for(process_next(store, settings), 1.0)  # returns though the Event never set
     assert "call-1" not in store.jobs
+
+
+def test_opening_line_spoken_carrier_is_sanitized_but_not_html_escaped():
+    from voice_service.profiles.shop_quote import opening_line
+
+    line = opening_line("Tom & Jerry\nTrucking\x07\t" + "z" * 200)
+    assert "\n" not in line and "\x07" not in line and "\t" not in line
+    assert "Tom & Jerry Trucking" in line and "&amp;" not in line
+    assert "z" * 61 not in line
+    assert "the carrier" in opening_line(None) and "the carrier" in opening_line("  \n ")

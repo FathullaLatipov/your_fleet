@@ -91,8 +91,16 @@ SHOP_TOOLS: list[dict[str, Any]] = [
 FALLBACK_CARRIER = "the carrier"
 
 
+def _clean_spoken(value: Any, limit: int = 60) -> str:
+    """Untrusted text -> one TTS-safe line: no control chars, single spaces, length-capped.
+    Not HTML-escaped: it is spoken, not prompt text."""
+    text = "".join(" " if (c.isspace() or ord(c) < 32 or ord(c) == 127) else c for c in str(value))
+    return " ".join(text.split())[:limit]
+
+
 def opening_line(carrier_name: str | None) -> str:
-    carrier_name = carrier_name or FALLBACK_CARRIER
+    name = _clean_spoken(carrier_name) if carrier_name else ""
+    carrier_name = name or FALLBACK_CARRIER
     return (
         f"Hi, this is an automated assistant calling for {carrier_name} about a truck "
         "repair quote. This call is recorded. Do you have a minute to give me a price "

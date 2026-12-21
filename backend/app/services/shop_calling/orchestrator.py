@@ -170,8 +170,8 @@ def _build_call_context(db: Session, wo: WorkOrder, cand) -> dict:
             questions = q
     svc = wo.service_type.value if hasattr(wo.service_type, "value") else str(wo.service_type)
     owner = db.get(User, wo.owner_user_id)
-    carrier_name = ((owner.carrier_name or owner.full_name or "").strip() or None
-                    if owner else None)
+    # Business identity only (spoken to a third party): never the owner's personal name.
+    carrier_name = ((owner.carrier_name or "").strip()[:60] or None) if owner else None
     return {
         "carrier_name": carrier_name,
         "service_type": svc,
