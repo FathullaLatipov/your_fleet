@@ -12,6 +12,24 @@ def test_shop_call_settings_default_off():
     assert s.shop_call_max_shops == 5
 
 
+def test_phase2_settings_defaults():
+    from app.config import Settings
+    s = Settings()
+    assert s.voice_service_url == ""
+    assert s.voice_service_token == ""
+    assert s.shop_call_allowlist == ""
+    assert s.shop_call_calling_hours == ""
+    assert s.shop_call_max_call_s == 180
+    assert s.shop_call_allowlist_set == set()
+
+
+def test_allowlist_parses_and_normalizes():
+    from app.config import Settings
+    s = Settings(shop_call_allowlist="+1 650-555-0001, (650) 555 0002 , +16505550001")
+    # spaces/dashes/parens stripped; leading + kept; duplicates collapse.
+    assert s.shop_call_allowlist_set == {"+16505550001", "6505550002"}
+
+
 def test_workordercall_table_and_quote_columns_exist():
     from app.models import Base, WorkOrderCall, WorkOrderCallStatus, WorkOrderQuote
 

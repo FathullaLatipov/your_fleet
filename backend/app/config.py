@@ -41,10 +41,32 @@ class Settings(BaseSettings):
     shop_call_enabled: bool = False
     shop_call_engine: str = "mock"
     shop_call_max_shops: int = 5
+    # Phase 2 (real calls). The Node voice-service endpoint + shared bearer token
+    # (the softphone SIP creds live in the voice-service's own env, never here).
+    # While shop_call_allowlist is non-empty only those E.164 numbers are dialed
+    # (test-number-first rollout); empty disables the allowlist. calling_hours is
+    # a local "HH:MM-HH:MM" window (empty = always). max_call_s caps one call.
+    # Changing any of these needs an API restart (get_settings is lru_cached).
+    voice_service_url: str = ""
+    voice_service_token: str = ""
+    shop_call_allowlist: str = ""
+    shop_call_calling_hours: str = ""
+    shop_call_max_call_s: int = 180
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def shop_call_allowlist_set(self) -> set[str]:
+        """Parsed allowlist: each entry stripped of spaces, dashes and parens,
+        keeping a leading '+' and digits. Empty string → empty set (disabled)."""
+        out: set[str] = set()
+        for raw in self.shop_call_allowlist.split(","):
+            cleaned = "".join(ch for ch in raw if ch.isdigit() or ch == "+")
+            if cleaned:
+                out.add(cleaned)
+        return out
 
 
 @lru_cache
