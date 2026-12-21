@@ -192,3 +192,99 @@ def test_rank_weights_shift_order():
     assert rank_quotes([pricey_fast, cheap_slow])[0].name == "cheap"
     # eta-weighted → fast wins
     assert rank_quotes([pricey_fast, cheap_slow], w_price=0.1, w_eta=0.8, w_dist=0.1)[0].name == "fast"
+
+
+# ---------------------------------------------------------------- Task 5: orchestrator
+
+import uuid as _uuid  # noqa: E402
+
+
+def _make_wo(db, service_type=WorkOrderServiceType.REPAIR, lat=_LAT, lng=_LNG,
+             status=None, text="Dallas, TX"):
+    from app.models import (User, UserRole, Vehicle, WorkOrder, WorkOrderStatus)
+    u = User(email=f"wo-{_uuid.uuid4().hex[:8]}@ex.com", password_hash="x",
+             full_name="Owner", role=UserRole.FLEET_MANAGER)
+    db.add(u); db.flush()
+    v = Vehicle(owner_user_id=u.id, unit_number="101")
+    db.add(v); db.flush()
+    wo = WorkOrder(owner_user_id=u.id, wo_number=1, vehicle_id=v.id,
+                   service_type=service_type, description="left steer flat",
+                   location_text=text, location_lat=lat, location_lng=lng,
+                   status=status or WorkOrderStatus.LOOKING_FOR_SHOP)
+    db.add(wo); db.commit()
+    return wo
+
+
+class _AllAnswer:
+    def call_shop(self, phone, ctx):
+        from app.services.shop_calling.engine import CallOutcome
+        return CallOutcome(answered=True, price_cents=60000, eta_minutes=60,
+                           eta_text="about 60 min", notes="ok",
+                           transcript=[{"speaker": "shop", "text": "$600, 1h"}])
+
+
+class _AllNoAnswer:
+    def call_shop(self, phone, ctx):
+        from app.services.shop_calling.engine import CallOutcome
+        return CallOutcome(answered=False, notes="no answer")
+
+
+def test_run_quote_calls_creates_quotes_and_moves_to_quote_received(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderQuote, WorkOrderStatus
+    from app.services.shop_calling import orchestrator
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-1001")
+    _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-1002")
+    wo = _make_wo(db)
+
+    summary = orchestrator.run_quote_calls(db, wo.id)
+    assert summary.answered == 2 and summary.quotes == 2 and summary.no_quotes is False
+    db.refresh(wo)
+    assert wo.status == WorkOrderStatus.QUOTE_RECEIVED
+    quotes = db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).all()
+    assert len(quotes) == 2
+    assert all(q.rank in (1, 2) and q.distance_mi is not None and q.eta_minutes == 60
+               for q in quotes)
+    assert db.query(WorkOrderCall).filter_by(work_order_id=wo.id).count() == 2
+
+
+def test_run_quote_calls_no_answers_stays_looking_and_lists_numbers(db, monkeypatch):
+    from app.models import WorkOrderQuote, WorkOrderStatus
+    from app.services.shop_calling import orchestrator
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllNoAnswer())
+
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-2001")
+    wo = _make_wo(db)
+    summary = orchestrator.run_quote_calls(db, wo.id)
+    assert summary.no_quotes is True
+    assert any(c["phone"] == "(214) 555-2001" for c in summary.candidates_without_answer)
+    db.refresh(wo)
+    assert wo.status == WorkOrderStatus.LOOKING_FOR_SHOP
+    assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 0
+
+
+def test_run_quote_calls_is_idempotent(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderQuote
+    from app.services.shop_calling import orchestrator
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-3001")
+    wo = _make_wo(db)
+    orchestrator.run_quote_calls(db, wo.id)
+    orchestrator.run_quote_calls(db, wo.id)  # second run must not re-dial
+    assert db.query(WorkOrderCall).filter_by(work_order_id=wo.id).count() == 1
+    assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
+
+
+def test_run_quote_calls_flags_unresolved_location(db, monkeypatch):
+    from app.services.shop_calling import discovery, orchestrator
+    monkeypatch.setattr(discovery, "resolve_query", lambda _db, _q: {"mode": "none"})
+    engine_used = {"called": False}
+    def _fail_engine(_s):
+        engine_used["called"] = True
+        return _AllAnswer()
+    monkeypatch.setattr(orchestrator, "get_engine", _fail_engine)
+    wo = _make_wo(db, lat=None, lng=None, text="vague place")
+    summary = orchestrator.run_quote_calls(db, wo.id)
+    assert summary.unresolved_location is True and summary.called == 0
+    assert engine_used["called"] is False
