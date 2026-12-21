@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
+import { DateRangePicker } from "@/components/DateRangePicker";
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
@@ -348,15 +349,8 @@ function ReportsInner() {
                            onChange={(e) => setOpt(r.key, { month: e.target.value })} />
                   )}
                   {r.filters.includes("period") && o.period === "custom" && (
-                    <span className="flex flex-wrap items-center gap-1.5 text-sm text-steel">
-                      <input type="date" className="field !w-auto !py-1.5 text-sm" aria-label="From date"
-                             value={o.from} max={o.to || undefined}
-                             onChange={(e) => setOpt(r.key, { from: e.target.value })} />
-                      to
-                      <input type="date" className="field !w-auto !py-1.5 text-sm" aria-label="To date"
-                             value={o.to} min={o.from || undefined}
-                             onChange={(e) => setOpt(r.key, { to: e.target.value })} />
-                    </span>
+                    <DateRangePicker from={o.from} to={o.to} max={defaults.to}
+                                     onChange={(from, to) => setOpt(r.key, { from, to })} />
                   )}
                   {r.filters.includes("months") && (
                     <span className="flex flex-wrap items-center gap-1.5 text-sm text-steel">
