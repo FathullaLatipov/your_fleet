@@ -151,3 +151,44 @@ def test_ringcentral_engine_not_implemented():
 def test_get_engine_defaults_to_mock():
     from app.services.shop_calling.engine import MockEngine, get_engine
     assert isinstance(get_engine(SimpleNamespace(shop_call_engine="mock")), MockEngine)
+
+
+# ---------------------------------------------------------------- Task 4: ranking
+
+
+def _q(price_cents=None, eta_minutes=None, distance_mi=None, name="q"):
+    return SimpleNamespace(price_cents=price_cents, eta_minutes=eta_minutes,
+                           distance_mi=distance_mi, name=name, rank=None)
+
+
+def test_rank_cheaper_faster_closer_wins():
+    from app.services.shop_calling.ranking import rank_quotes
+    a = _q(10000, 60, 10, "A")
+    b = _q(20000, 120, 20, "B")
+    ranked = rank_quotes([b, a])
+    assert [r.name for r in ranked] == ["A", "B"]
+    assert a.rank == 1 and b.rank == 2
+
+
+def test_rank_missing_price_sorts_below_complete():
+    from app.services.shop_calling.ranking import rank_quotes
+    full = _q(10000, 60, 10, "full")
+    noprice = _q(None, 30, 5, "noprice")  # faster+closer but no price
+    ranked = rank_quotes([noprice, full])
+    assert ranked[0].name == "full" and ranked[0].rank == 1
+
+
+def test_rank_caps_to_top():
+    from app.services.shop_calling.ranking import rank_quotes
+    items = [_q(10000 + i, 60, 10, f"q{i}") for i in range(6)]
+    assert len(rank_quotes(items, top=3)) == 3
+
+
+def test_rank_weights_shift_order():
+    from app.services.shop_calling.ranking import rank_quotes
+    pricey_fast = _q(100000, 30, 10, "fast")
+    cheap_slow = _q(50000, 120, 10, "cheap")
+    # price-weighted default → cheap wins
+    assert rank_quotes([pricey_fast, cheap_slow])[0].name == "cheap"
+    # eta-weighted → fast wins
+    assert rank_quotes([pricey_fast, cheap_slow], w_price=0.1, w_eta=0.8, w_dist=0.1)[0].name == "fast"
