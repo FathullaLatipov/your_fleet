@@ -334,6 +334,104 @@ AUTHORIZATION_ID`, `ANTHROPIC_API_KEY`, `ELEVENLABS_API_KEY`, `ELEVENLABS_VOICE_
 5. **Server access** — where the voice-service container runs (same VPS, own
    compose service) and where SIP/provider secrets are stored.
 
+## Build revision (chosen 2026-12-22): reuse `call-agent` + RingCentral, in `yourfleet/voice-service/`
+
+The owner made two build decisions after recon showed that `call-agent/`
+(WolfCity-Finance's own, actively-developed Python voice agent, already sitting
+in this working tree) implements ~90% of the needed loop. These **supersede the
+"Node voice-service from scratch + Deepgram" choice above** while keeping every
+Goal, Constraint, legal posture, the backend↔voice-service contract, the
+itemized-quote schema, the async lifecycle rules, and the rollout unchanged.
+
+**Decision 1 — reuse `call-agent`'s Python conversation core, swap telephony to
+RingCentral.** `call-agent` is Python (Twilio); the RingCentral Cloud Phone SDK
+(`ringcentral-softphone-ts`) is **Node/TS only**. Rather than a pure-Python SIP
+stack (fragile; no first-party SDK) or REST/RingOut (no raw media), RingCentral
+is realized as a **thin Node SIP edge** that bridges media to the reused Python
+session over a WebSocket — the same shape `call-agent` already uses for Twilio
+Media Streams.
+
+**Decision 2 — vendor into `yourfleet/voice-service/`.** The reusable modules are
+copied into a new, self-contained directory in the YourFleet repo (not a
+submodule, not a branch of `call-agent`). YourFleet stays self-contained; the
+trade-off (a fork of `call-agent` that can drift) is accepted.
+
+### Revised architecture
+
+```
+YourFleet backend (Plan A — DONE, engine=ringcentral async path)
+   │  POST {VOICE_SERVICE_URL}/calls {call_id, phone_e164, context, callback_url, record, lang}
+   ▼
+┌─ yourfleet/voice-service/  (Python, vendored call-agent core) ──────────────────────┐
+│  intake API (FastAPI) + single-worker job queue (one SIP device → sequential)        │
+│  per job: tell the Node edge to dial → the edge connects back to this service's       │
+│    /stream WS and bridges media as Twilio-shaped frames → the reused PhoneCall         │
+│    session runs: streaming STT (Azure, English) → ClaudeBrain (SHOP tool profile)      │
+│    → ElevenLabs TTS (mu-law 8k); barge-in; voicemail guard; hard time caps             │
+│  capture inbound+outbound audio → recording file (consent-on-objection delete)         │
+│  on end: POST result to callback_url + PUT recording to the backend  (bearer auth)     │
+└────────────────────────────────────────────────────────────────────────────────────┘
+   ▲ POST /dial {call_id, phone}        │ WS /stream?call_id=  (Twilio-shaped: start/media/mark/clear/stop)
+   │                                    ▼
+┌─ yourfleet/voice-service/edge/  (Node, ringcentral-softphone-ts) ───────────────────┐
+│  Softphone({ ...SIP creds, codec: "PCMU/8000" })  → register() once, one call at a time│
+│  /dial → softphone.call(e164); on("audio")(mu-law 8k Buffer) → base64 → Twilio-shaped  │
+│    {"event":"media","media":{"payload":…,"track":"inbound"}} over WS                   │
+│  WS media in → base64-decode → streamAudio(buf); {"event":"clear"} → streamer.stop()    │
+│  streamer "finished" → synthesize a Twilio {"event":"mark"} echo (PhoneCall turn-done)  │
+│  non2xxResponse/disposed → {"event":"stop"} + outcome hint                              │
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**Why this is low-risk reuse.** RingCentral's `codec:"PCMU/8000"` yields **mu-law
+8 kHz** — exactly Twilio's wire format — so `call-agent`'s audio codecs
+(`audio.py`) and the whole `PhoneCall` media path are reused unchanged. The one
+Twilio-ism that RingCentral lacks is the **`mark`-echo = "caller finished hearing
+the clip"** turn-completion signal; the edge **synthesizes it from the SDK
+streamer's `finished` event**, so `PhoneCall`'s turn timing works untouched.
+
+### Reuse / replace map (from the call-agent seam analysis)
+
+- **Reuse ~unchanged (vendor-copy):** `brain.py` (ClaudeBrain streaming tool loop,
+  SentenceSplitter, Turn/Action, usage costing), `speech/*` streaming adapters
+  (`azure_stream`, `elevenlabs_tts`, `phone_voice`, `guard`, `base`, `lang`,
+  `pronounce`), `audio.py` (mu-law codecs/resample), `qa.py`, `config.py`
+  (trimmed), and `PhoneCall` (`phone_live.py`) + its WS-driver (`platform/voice.py`
+  shape) + the streaming-STT factory (`lab_live.default_stt_factory`).
+- **Replace / new:** `telephony/twilio.py` → the **Node RingCentral edge** +
+  a small Python `/dial` client; the **SHOP tool profile** (`record_quote`,
+  `set_outcome`, `end_call`) replacing the sales tools; a **repair-shop English
+  system prompt** replacing `prompts.system_prompt`; the **intake `POST /calls`**
+  endpoint (matches Plan A's dispatch contract, not call-agent's lead-based one);
+  the **result `POST callback_url`** step (modeled on `to_kommo`, slotted into the
+  session's finalize/`finally` block) + **recording PUT**; recording capture +
+  consent-on-objection delete. CRM/Kommo, lead/board, memory, legacy
+  `CallSession`/`app.py` are **not** vendored.
+- **Brain refactor (small):** make the tool set + system prompt a per-session
+  **profile** injected into `ClaudeBrain.__init__` (today `TOOLS` is a module
+  global and the prompt is hard-coded to the sales domain), so the same engine
+  serves the shop-quote profile. Keep `ScriptedBrain` for keyless tests.
+
+### STT choice
+
+Reuse `call-agent`'s **Azure streaming STT** for English (already integrated,
+word/endpointing-based turn-taking). **Deepgram is deferred** (optional later via
+config) — reusing the existing adapter is less new code and keeps the proven
+turn-taking. This narrows the Deepgram goal above to "nice-to-have," not required.
+
+### Unchanged from the original design
+
+The **backend↔voice-service contract** (dispatch body, result callback, recording
+PUT, idempotency on `call_id`), the **itemized `record_quote` schema →
+`WorkOrderQuote.breakdown`**, the **async lifecycle** (outstanding-row ledger,
+per-callback ranking, progressive Telegram notify, radius-expand/manual fallback —
+all already built on the backend in Plan A), the **legal posture** (AI +
+recording disclosure, allowlist, calling hours, DNC, consent-on-objection delete),
+**cost caps**, and the **rollout (2a test number first → 2b allowlisted real shops
+→ 2c general)** and **rollback** all stand exactly as written above. The owner's
+open decisions (SIP creds, caller ID, ElevenLabs English voice id, disclosure
+wording, server placement) still gate turning on real calls.
+
 ## Out of scope (future)
 
 Parallel calls (multiple SIP devices), phone-based booking/negotiation, Spanish,
