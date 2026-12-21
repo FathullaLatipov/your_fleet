@@ -365,6 +365,76 @@ def test_run_quote_calls_flags_unresolved_location(db, monkeypatch):
     assert engine_used["called"] is False
 
 
+# ------------------------------------------------- Phase 2: async dispatch (Task 3)
+
+class _CaptureDispatch:
+    """Stand-in for voice_client.dispatch_call — records jobs, never does HTTP."""
+    def __init__(self, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    def __call__(self, *, call_id, phone, context, callback_url, settings):
+        self.calls.append({"call_id": call_id, "phone": phone,
+                           "context": context, "callback_url": callback_url})
+        if self.fail:
+            from app.services.shop_calling.voice_client import VoiceDispatchError
+            raise VoiceDispatchError("unreachable")
+
+
+def test_dispatch_creates_queued_rows_and_posts_one_job_per_candidate(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-5002")
+    wo = _make_wo(db)
+
+    summary = orchestrator.dispatch_quote_calls(
+        db, wo.id, callback_base="https://api.example.com")
+    assert summary.called == 2
+    assert len(cap.calls) == 2
+    rows = db.query(WorkOrderCall).filter_by(work_order_id=wo.id).all()
+    assert len(rows) == 2
+    assert {r.status for r in rows} == {WorkOrderCallStatus.QUEUED}
+    assert {r.engine for r in rows} == {"ringcentral"}
+    assert {c["call_id"] for c in cap.calls} == {str(r.id) for r in rows}
+    assert all(c["callback_url"]
+               == f"https://api.example.com/api/internal/shop-calls/{c['call_id']}/result"
+               for c in cap.calls)
+
+
+def test_dispatch_skips_businesses_already_called(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    b = _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-6001")
+    wo = _make_wo(db)
+    db.add(WorkOrderCall(work_order_id=wo.id, business_id=b.id, phone=b.phone,
+                         engine="ringcentral", status=WorkOrderCallStatus.COMPLETED))
+    db.commit()
+
+    summary = orchestrator.dispatch_quote_calls(
+        db, wo.id, callback_base="https://api.example.com")
+    assert summary.called == 0
+    assert len(cap.calls) == 0
+
+
+def test_dispatch_marks_failed_when_voice_service_unreachable(db, monkeypatch):
+    from app.models import WorkOrderCall, WorkOrderCallStatus
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch(fail=True)
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7001")
+    wo = _make_wo(db)
+
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    rows = db.query(WorkOrderCall).filter_by(work_order_id=wo.id).all()
+    assert len(rows) == 1
+    assert rows[0].status == WorkOrderCallStatus.FAILED
+
+
 # ---------------------------------------------------------------- Task 6: web API
 
 from tests.test_api import client, login, make_user  # noqa: E402,F401

@@ -25,6 +25,7 @@ from app.models import (
 from app.services.shop_calling.discovery import ensure_location, find_candidate_shops
 from app.services.shop_calling.engine import CallContext, get_engine
 from app.services.shop_calling.ranking import rank_quotes
+from app.services.shop_calling.voice_client import VoiceDispatchError, dispatch_call
 
 
 @dataclass
@@ -151,3 +152,68 @@ def run_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
         called=len(candidates), answered=answered, quotes=len(quotes),
         no_quotes=len(quotes) == 0, unresolved_location=False,
         candidates_without_answer=no_answer)
+
+
+# ------------------------------------------------- Phase 2: async (real) dialing
+
+def _build_call_context(wo: WorkOrder, cand) -> dict:
+    """The context the voice-service hands to Claude for this call. `questions`
+    comes from the Gemini triage when present (None-safe), else empty."""
+    questions: list = []
+    if isinstance(wo.ai_analysis, dict):
+        q = wo.ai_analysis.get("questions")
+        if isinstance(q, list):
+            questions = q
+    svc = wo.service_type.value if hasattr(wo.service_type, "value") else str(wo.service_type)
+    return {
+        "service_type": svc,
+        "description": wo.description,
+        "ai_analysis": wo.ai_analysis,
+        "shop_name": cand.name,
+        "questions": questions,
+    }
+
+
+def dispatch_quote_calls(db: Session, wo_id, *, max_shops: int | None = None,
+                         callback_base: str) -> QuoteRunSummary:
+    """Async counterpart of run_quote_calls for the ringcentral engine: find
+    candidate shops, create a QUEUED WorkOrderCall per shop not already called,
+    and POST a call job to the voice-service for each. Results arrive later via
+    the internal result callback. Row-locks the work order first (same as the
+    inline path) so concurrent dispatches serialize. Returns a summary whose
+    `called` is the number of jobs actually dispatched."""
+    settings = get_settings()
+    wo = db.get(WorkOrder, wo_id, with_for_update=True)
+    if wo is None:
+        raise ValueError("work order not found")
+    if not ensure_location(db, wo):
+        return QuoteRunSummary(unresolved_location=True)
+
+    cap = max_shops or settings.shop_call_max_shops
+    candidates = find_candidate_shops(db, wo, max_shops=cap)
+    already = set(db.execute(
+        select(WorkOrderCall.business_id).where(WorkOrderCall.work_order_id == wo.id)
+    ).scalars().all())
+    base = callback_base.rstrip("/")
+
+    dispatched = 0
+    for cand in candidates:
+        if cand.business_id in already:
+            continue
+        call = WorkOrderCall(
+            work_order_id=wo.id, business_id=cand.business_id, phone=cand.phone,
+            engine="ringcentral", status=WorkOrderCallStatus.QUEUED)
+        db.add(call)
+        db.flush()
+        callback_url = f"{base}/api/internal/shop-calls/{call.id}/result"
+        try:
+            dispatch_call(call_id=str(call.id), phone=cand.phone,
+                          context=_build_call_context(wo, cand),
+                          callback_url=callback_url, settings=settings)
+            dispatched += 1
+        except VoiceDispatchError:
+            call.status = WorkOrderCallStatus.FAILED
+            call.ended_at = utcnow()
+
+    db.commit()
+    return QuoteRunSummary(called=dispatched, no_quotes=True)
