@@ -34,6 +34,13 @@ class Settings(BaseSettings):
     # Alias that Google keeps pointed at the current Flash-Lite model, so it
     # won't 404 like a pinned version does once that version is retired.
     gemini_model: str = "gemini-flash-lite-latest"
+    # Driver AI shop-calling. Master kill switch — while false the get-quotes /
+    # driver-accept endpoints 404 and both UIs hide their triggers. Engine is
+    # "mock" (realistic quotes, no real dialing) until the RingCentral voice
+    # service lands (Phase 2). max_shops caps how many shops one request calls.
+    shop_call_enabled: bool = False
+    shop_call_engine: str = "mock"
+    shop_call_max_shops: int = 5
 
     @property
     def cors_origin_list(self) -> list[str]:

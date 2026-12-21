@@ -810,6 +810,17 @@ class QuoteStatus(str, enum.Enum):
     DECLINED = "declined"
 
 
+class WorkOrderCallStatus(str, enum.Enum):
+    """Lifecycle of one AI call to one shop (driver AI shop-calling)."""
+    QUEUED = "queued"
+    DIALING = "dialing"
+    ANSWERED = "answered"
+    NO_ANSWER = "no_answer"
+    BUSY = "busy"
+    FAILED = "failed"
+    COMPLETED = "completed"
+
+
 class WorkOrder(Base):
     """Carrier-side repair work order.
 
@@ -888,10 +899,45 @@ class WorkOrderQuote(Base):
     status: Mapped[QuoteStatus] = mapped_column(
         str_enum(QuoteStatus), default=QuoteStatus.PENDING
     )
+    # AI shop-calling extras: numeric ETA for ranking (keep the human `eta` too),
+    # distance from the truck, the call that produced this quote, and the rank
+    # the balanced scorer assigned (1 = best). All None for manual quotes.
+    eta_minutes: Mapped[int | None] = mapped_column(Integer)
+    distance_mi: Mapped[float | None] = mapped_column(Float)
+    work_order_call_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("work_order_calls.id")
+    )
+    rank: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (CheckConstraint("price_cents IS NULL OR price_cents >= 0",
                                       name="ck_quote_price"),)
+
+
+class WorkOrderCall(Base):
+    """One AI call to one shop for a work order (driver AI shop-calling).
+
+    Records the dial, the structured outcome Claude returned, and the cost.
+    Personal data (phone, transcript) is stored but never written to logs."""
+
+    __tablename__ = "work_order_calls"
+
+    id: Mapped[uuid.UUID] = pk()
+    work_order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("work_orders.id"), index=True)
+    business_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("businesses.id"))
+    phone: Mapped[str | None] = mapped_column(String(32))
+    engine: Mapped[str] = mapped_column(String(16))  # mock | ringcentral
+    status: Mapped[WorkOrderCallStatus] = mapped_column(
+        str_enum(WorkOrderCallStatus), default=WorkOrderCallStatus.QUEUED
+    )
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    duration_s: Mapped[int | None] = mapped_column(Integer)
+    transcript: Mapped[list | None] = mapped_column(JSON)  # list of {speaker, text}
+    outcome: Mapped[dict | None] = mapped_column()  # {price_cents, eta_minutes, notes}
+    llm_usd: Mapped[float | None] = mapped_column(Float)
+    tts_chars: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class WorkOrderEvent(Base):
