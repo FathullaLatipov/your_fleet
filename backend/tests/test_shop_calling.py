@@ -288,3 +288,109 @@ def test_run_quote_calls_flags_unresolved_location(db, monkeypatch):
     summary = orchestrator.run_quote_calls(db, wo.id)
     assert summary.unresolved_location is True and summary.called == 0
     assert engine_used["called"] is False
+
+
+# ---------------------------------------------------------------- Task 6: web API
+
+from tests.test_api import client, login, make_user  # noqa: E402,F401
+
+BASE = "/api/fleet/work-orders"
+
+
+def _fleet(client, db, email="shopcall@ex.com"):
+    from app.models import UserRole
+    u = make_user(db, email, role=UserRole.FLEET_MANAGER)
+    return u, login(client, email)
+
+
+def _wo_for(db, owner_id, service_type=WorkOrderServiceType.REPAIR, lat=_LAT, lng=_LNG,
+            status=None, text="Dallas, TX", wo_number=1):
+    from app.models import Vehicle, WorkOrder, WorkOrderStatus
+    v = Vehicle(owner_user_id=owner_id, unit_number=f"U{wo_number}")
+    db.add(v); db.flush()
+    wo = WorkOrder(owner_user_id=owner_id, wo_number=wo_number, vehicle_id=v.id,
+                   service_type=service_type, description="left steer flat",
+                   location_text=text, location_lat=lat, location_lng=lng,
+                   status=status or WorkOrderStatus.LOOKING_FOR_SHOP)
+    db.add(wo); db.commit()
+    return wo
+
+
+def _enable(monkeypatch, **over):
+    from app.config import get_settings
+    s = get_settings()
+    vals = {"shop_call_enabled": True, "shop_call_engine": "mock",
+            "shop_call_max_shops": 5, **over}
+    for k, v in vals.items():
+        monkeypatch.setattr(s, k, v)
+
+
+def test_get_quotes_disabled_returns_404(client, db):
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    r = client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert r.status_code == 404
+
+
+def test_get_quotes_requires_location(client, db, monkeypatch):
+    from app.services.shop_calling import discovery
+    _enable(monkeypatch)
+    monkeypatch.setattr(discovery, "resolve_query", lambda _db, _q: {"mode": "none"})
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id, lat=None, lng=None, text="vague")
+    r = client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert r.status_code == 422
+
+
+def test_get_quotes_then_list_shortlist(client, db, monkeypatch):
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch)
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-7001")
+    _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-7002")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    r = client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "quote_received"
+    g = client.get(f"{BASE}/{wo.id}/quotes", headers=h)
+    assert g.status_code == 200, g.text
+    items = g.json()["quotes"]
+    assert len(items) == 2
+    assert all({"price_cents", "eta_minutes", "distance_mi", "rank"} <= set(q) for q in items)
+    assert [q["rank"] for q in items] == sorted(q["rank"] for q in items)
+
+
+def test_driver_accept_commits_to_approved(client, db, monkeypatch):
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch)
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-8001")
+    _shop(db, "Mech B", 32.84, -96.80, BusinessCategory.MOBILE_MECHANIC, "(214) 555-8002")
+    u, h = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    client.post(f"{BASE}/{wo.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    quotes = client.get(f"{BASE}/{wo.id}/quotes", headers=h).json()["quotes"]
+    chosen = quotes[0]["id"]
+    r = client.post(f"{BASE}/{wo.id}/driver-accept/{chosen}", headers=h)
+    assert r.status_code == 200, r.text
+    detail = r.json()
+    assert detail["status"] == "approved"
+    assert detail["accepted_quote_id"] == chosen
+    statuses = {q["id"]: q["status"] for q in detail["quotes"]}
+    assert statuses[chosen] == "accepted"
+    assert all(v == "declined" for k, v in statuses.items() if k != chosen)
+
+
+def test_driver_accept_rejects_foreign_quote(client, db, monkeypatch):
+    from app.services.shop_calling import orchestrator
+    _enable(monkeypatch)
+    monkeypatch.setattr(orchestrator, "get_engine", lambda s: _AllAnswer())
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-9001")
+    u, h = _fleet(client, db)
+    wo1 = _wo_for(db, u.id, wo_number=1)
+    wo2 = _wo_for(db, u.id, wo_number=2)
+    client.post(f"{BASE}/{wo2.id}/get-quotes", headers=h, json={"call_type": "roadside"})
+    foreign_qid = client.get(f"{BASE}/{wo2.id}/quotes", headers=h).json()["quotes"][0]["id"]
+    r = client.post(f"{BASE}/{wo1.id}/driver-accept/{foreign_qid}", headers=h)
+    assert r.status_code == 404
