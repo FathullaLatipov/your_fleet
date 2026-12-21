@@ -6,7 +6,7 @@ import secrets
 import uuid
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -25,6 +25,7 @@ from app.models import (
 )
 from app.schemas import LinkCodeIn, LinkCodeOut, PtiOut, TelegramDriverOut, TelegramStatusOut
 from app.security import require_roles
+from app.services.fleet_history import inspection_history
 
 router = APIRouter(prefix="/api/fleet", tags=["telegram"])
 fleet_user = require_roles(UserRole.DRIVER, UserRole.FLEET_MANAGER, UserRole.ADMIN)
@@ -113,6 +114,16 @@ def list_pti(owner: User = Depends(fleet_user), db: Session = Depends(get_db)):
         .order_by(PreTripInspection.performed_at.desc()).limit(200)
     ).scalars().all()
     return [PtiOut.model_validate(r) for r in rows]
+
+
+@router.get("/pti/history")
+def pti_history(month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+                vehicle_id: uuid.UUID | None = Query(default=None),
+                owner: User = Depends(fleet_user), db: Session = Depends(get_db)):
+    """One month of inspections per truck, bucketed by week and by checklist item."""
+    now = utcnow()
+    year, mon = (int(month[:4]), int(month[5:7])) if month else (now.year, now.month)
+    return inspection_history(db, owner, year, mon, vehicle_id)
 
 
 def _owned_pti(pti_id: uuid.UUID, owner: User, db: Session) -> PreTripInspection:

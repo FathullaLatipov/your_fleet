@@ -67,6 +67,10 @@ export interface BusinessListItem {
   views_count: number;
   is_truck_stop: boolean;
   amenities: string[] | null;
+  /* OEM truck dealer branch: the makes it carries and the dealer group. */
+  is_oem_dealer: boolean;
+  oem_brands: string[] | null;
+  dealer_group: string | null;
   distance_miles: number | null;
 }
 
@@ -128,6 +132,10 @@ export interface BusinessDetail {
   views_count: number;
   is_truck_stop: boolean;
   amenities: string[] | null;
+  /* OEM truck dealer branch: the makes it carries and the dealer group. */
+  is_oem_dealer: boolean;
+  oem_brands: string[] | null;
+  dealer_group: string | null;
   is_claimed: boolean;
   is_verified: boolean;
   services: BusinessService[];

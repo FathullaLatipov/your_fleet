@@ -342,6 +342,23 @@ function BusinessPageInner() {
             </section>
           )}
 
+          {b.is_oem_dealer && (
+            <SectionCard icon="info" title="OEM dealer">
+              <div className="flex flex-wrap gap-2">
+                {(b.oem_brands ?? []).map((brand) => (
+                  <span key={brand}
+                        className="rounded-full bg-pine-wash px-3 py-1.5 text-sm font-medium text-pine">
+                    {brand}
+                  </span>
+                ))}
+              </div>
+              <p className="mt-2 text-sm text-steel">
+                Authorized dealer for genuine OEM parts and warranty service
+                {b.dealer_group ? ` — part of ${b.dealer_group}` : ""}. Call ahead to check a part is in stock.
+              </p>
+            </SectionCard>
+          )}
+
           {b.amenities && b.amenities.length > 0 && (
             <SectionCard icon="info" title="Amenities">
               <div className="flex flex-wrap gap-2">

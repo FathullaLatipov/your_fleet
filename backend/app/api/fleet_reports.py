@@ -3,16 +3,17 @@
 Every number comes from data the carrier entered or the marketplace recorded —
 nothing is estimated. format=json returns the same report for the preview UI.
 """
+import calendar
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.fleet import fleet_user
-from app.api.fleet_finance import _my_loans, monthly_costs
+from app.api.fleet import _last_months, fleet_user
+from app.api.fleet_finance import _my_loans, monthly_costs_for
 from app.api.fleet_ops import SERVICE_TYPE_LABELS, _collect_service_records, my_deadlines
 from app.db import get_db
 from app.models import (
@@ -23,6 +24,7 @@ from app.models import (
     WorkOrderStatus,
     utcnow,
 )
+from app.services.fleet_history import STAGES, breakdown_analysis, inspection_history
 from app.services.loans import amortization
 from app.services.report_export import report_to_pdf, report_to_xlsx
 
@@ -42,7 +44,13 @@ CATALOG = [
      "filters": ["period", "service_type"]},
     {"key": "cost", "name": "Monthly fleet cost",
      "desc": "Repairs, truck loans and trailer leases, month by month.",
-     "filters": []},
+     "filters": ["months"]},
+    {"key": "breakdown", "name": "Breakdown analysis",
+     "desc": "Time from the request coming in to the payment, stage by stage, for each truck.",
+     "filters": ["truck", "service_type", "period"]},
+    {"key": "inspections", "name": "Inspection history",
+     "desc": "Each truck's inspections for a month, week by week and item by item.",
+     "filters": ["truck", "month"]},
     {"key": "compliance", "name": "Deadlines & compliance",
      "desc": "Inspections, insurance, registrations, CDLs and medical cards due in the next 90 days.",
      "filters": []},
@@ -52,6 +60,9 @@ CATALOG = [
 ]
 
 
+MAX_COST_MONTHS = 36
+
+
 def _period_start(period: str) -> datetime | None:
     now = utcnow()
     if period == "ytd":
@@ -59,6 +70,68 @@ def _period_start(period: str) -> datetime | None:
     if period in ("90", "30"):
         return now - timedelta(days=int(period))
     return None
+
+
+class Range:
+    """The dates a report covers: a preset period, or explicit calendar dates
+    (which win when given). `end` is inclusive to the last instant of the day."""
+
+    def __init__(self, period: str, date_from: date | None, date_to: date | None):
+        if date_from and date_to and date_from > date_to:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                "The start date is after the end date")
+        if date_from or date_to:
+            self.start = (datetime.combine(date_from, time.min, tzinfo=timezone.utc)
+                          if date_from else None)
+            self.end = (datetime.combine(date_to, time.max, tzinfo=timezone.utc)
+                        if date_to else None)
+            self.label = _range_label(date_from, date_to)
+        else:
+            self.start, self.end, self.label = _period_start(period), None, PERIODS[period]
+
+
+def _fmt_day(d: date) -> str:
+    return f"{d.strftime('%b')} {d.day}, {d.year}"
+
+
+def _range_label(a: date | None, b: date | None) -> str:
+    if a and b:
+        if a.day == 1 and (a.year, a.month) == (b.year, b.month) \
+                and b.day == calendar.monthrange(b.year, b.month)[1]:
+            return f"{calendar.month_name[a.month]} {a.year}"  # a whole calendar month
+        return f"{_fmt_day(a)} - {_fmt_day(b)}"
+    return f"From {_fmt_day(a)}" if a else f"Until {_fmt_day(b)}"
+
+
+def _parse_month(value: str) -> tuple[int, int]:
+    y, m = int(value[:4]), int(value[5:7])
+    if not 1 <= m <= 12 or y < 2000:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Bad month")
+    return y, m
+
+
+def _month_span(month_from: str | None, month_to: str | None) -> list[str]:
+    """YYYY-MM months from..to inclusive; the last 6 when neither is given."""
+    if not month_from and not month_to:
+        return _last_months(utcnow(), 6)
+    now = utcnow()
+    end = _parse_month(month_to) if month_to else (now.year, now.month)
+    start = _parse_month(month_from) if month_from else end
+    if start > end:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "The first month is after the last month")
+    out, (y, m) = [], start
+    while (y, m) <= end:
+        out.append(f"{y:04d}-{m:02d}")
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        if len(out) > MAX_COST_MONTHS:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                                f"Pick {MAX_COST_MONTHS} months or fewer")
+    return out
+
+
+def _month_name(ym: str) -> str:
+    return f"{calendar.month_abbr[int(ym[5:7])]} {ym[:4]}"
 
 
 def _own_unit(db: Session, user: User, vehicle_id: uuid.UUID | None) -> Vehicle | None:
@@ -131,9 +204,9 @@ def build_loan(db: Session, user: User, one: Vehicle | None) -> dict:
     }
 
 
-def build_maint(db: Session, user: User, one: Vehicle | None, period: str) -> dict:
+def build_maint(db: Session, user: User, one: Vehicle | None, rng: Range) -> dict:
     records = _collect_service_records(db, user, one.id if one else None,
-                                       date_from=_period_start(period))
+                                       date_from=rng.start, date_to=rng.end)
     rows = [[
         (r["date"] or "")[:10],
         f"#{r['unit_number']}" if r.get("unit_number") else "",
@@ -146,10 +219,10 @@ def build_maint(db: Session, user: User, one: Vehicle | None, period: str) -> di
     total = sum(r[6] for r in rows)
     return {
         "title": "Service records" + (f" - Truck #{one.unit_number}" if one else ""),
-        "subtitle": f"{'Truck #' + one.unit_number if one else 'All trucks'} - {PERIODS[period]}",
+        "subtitle": f"{'Truck #' + one.unit_number if one else 'All trucks'} - {rng.label}",
         "summary": [["Records", str(len(rows))], ["Total cost", _money(total)],
                     ["Trucks", str(len({r[1] for r in rows if r[1]}))],
-                    ["Period", PERIODS[period]]],
+                    ["Period", rng.label]],
         "sections": [{
             "heading": "Repairs and service",
             "columns": [_col("Date", "date", .8), _col("Truck", w=.55), _col("Type", w=.9),
@@ -161,13 +234,14 @@ def build_maint(db: Session, user: User, one: Vehicle | None, period: str) -> di
     }
 
 
-def build_workorders(db: Session, user: User, period: str,
+def build_workorders(db: Session, user: User, rng: Range,
                      service_type: str | None = None) -> dict:
     q = select(WorkOrder).where(WorkOrder.owner_user_id == user.id,
                                 WorkOrder.status == WorkOrderStatus.CLOSED)
-    start = _period_start(period)
-    if start is not None:
-        q = q.where(WorkOrder.closed_at >= start)
+    if rng.start is not None:
+        q = q.where(WorkOrder.closed_at >= rng.start)
+    if rng.end is not None:
+        q = q.where(WorkOrder.closed_at <= rng.end)
     if service_type:
         q = q.where(WorkOrder.service_type == service_type)
     orders = db.execute(q.order_by(WorkOrder.closed_at.desc())).scalars().all()
@@ -221,7 +295,7 @@ def build_workorders(db: Session, user: User, period: str,
         })
     return {
         "title": "Work orders",
-        "subtitle": f"Closed work orders - {scope} - {PERIODS[period]}",
+        "subtitle": f"Closed work orders - {scope} - {rng.label}",
         "summary": [["Closed orders", str(len(rows))], ["Total paid", _money(total)],
                     ["Discounts", _money(sum(r[7] for r in rows))],
                     ["Service type", scope]],
@@ -229,14 +303,24 @@ def build_workorders(db: Session, user: User, period: str,
     }
 
 
-def build_cost(db: Session, user: User) -> dict:
-    data = monthly_costs(user=user, db=db)
+def build_cost(db: Session, user: User, months: list[str] | None = None) -> dict:
+    explicit = months is not None
+    months = months or _last_months(utcnow(), 6)
+    data = monthly_costs_for(db, user, months)
     rows = [[m["month"], m["repairs_cents"], m["loans_cents"], m["leases_cents"], m["total_cents"]]
             for m in data["months"]]
+    n = len(months)
+    if not explicit:
+        span = "Last 6 months"
+    elif n == 1:
+        span = _month_name(months[0])
+    else:
+        span = f"{_month_name(months[0])} - {_month_name(months[-1])}"
     return {
         "title": "Monthly fleet cost",
-        "subtitle": "Last 6 months - loan and lease columns are current monthly commitments",
-        "summary": [["6-month total", _money(sum(r[4] for r in rows))],
+        "subtitle": f"{span} - loan and lease columns are current monthly commitments",
+        "summary": [[f"{n}-month total" if n != 1 else "Month total",
+                     _money(sum(r[4] for r in rows))],
                     ["Fixed costs / month", _money(data["loan_monthly_cents"] + data["lease_monthly_cents"])],
                     ["Financed trucks", str(data["financed_trucks"])],
                     ["Leased trailers", str(data["leased_trailers"])]],
@@ -314,6 +398,139 @@ def build_drivers(db: Session, user: User) -> dict:
     }
 
 
+def _hours(h: float | None) -> float | str:
+    return round(h, 1) if h is not None else ""
+
+
+def build_breakdown(db: Session, user: User, one: Vehicle | None, rng: Range,
+                    service_type: str | None = None) -> dict:
+    """Request-to-payment timing per truck and per work order."""
+    data = breakdown_analysis(db, user, date_from=rng.start, date_to=rng.end,
+                              vehicle_id=one.id if one else None, service_type=service_type)
+    stage_cols = [_col(f"{label} (h)", "dec1", .85) for _, label in STAGES]
+
+    truck_rows = []
+    for t in data["trucks"]:
+        staged = t["staged"]
+        truck_rows.append([
+            f"#{t['unit_number']}" if t["unit_number"] else "Trailer only",
+            t["requests"], t["closed"], t["open"],
+            *[_hours(t["stage_hours"][k] / staged) if staged else "" for k, _ in STAGES],
+            _hours(t["closed_hours"] / t["closed"]) if t["closed"] else "",
+            _hours(t["longest_hours"]) if t["closed"] else "",
+            round((t["closed_hours"] + t["open_hours"]) / 24, 1),
+            t["paid_cents"],
+        ])
+
+    order_rows = []
+    for r in data["orders"]:
+        wo = r["wo"]
+        detail = r["has_stage_detail"]
+        order_rows.append([
+            f"WO-{wo.wo_number}",
+            f"#{r['unit_number']}" if r["unit_number"] else "",
+            SERVICE_TYPE_LABELS.get(wo.service_type.value, wo.service_type.value),
+            r["requested_at"].strftime("%Y-%m-%d %H:%M"),
+            r["finished_at"].strftime("%Y-%m-%d %H:%M") if r["finished_at"] else "",
+            "Paid & closed" if r["closed"] else wo.status.value.replace("_", " ").capitalize(),
+            *[_hours(r["stage_hours"][k]) if detail else "" for k, _ in STAGES],
+            _hours(r["total_hours"]),
+            (wo.final_amount_cents or 0) if r["closed"] else "",
+        ])
+
+    closed = [r for r in data["orders"] if r["closed"]]
+    avg = sum(r["total_hours"] for r in closed) / len(closed) if closed else None
+    scope = SERVICE_TYPE_LABELS[service_type] if service_type else "All service types"
+    n_stage = len(STAGES)
+    return {
+        "title": "Breakdown analysis" + (f" - Truck #{one.unit_number}" if one else ""),
+        "subtitle": f"Request to payment - {scope} - requested {rng.label}"
+                    " - hours are clock time between recorded status changes",
+        "summary": [["Requests", str(len(data["orders"]))],
+                    ["Paid & closed", str(len(closed))],
+                    ["Avg request to payment", f"{avg:.1f} h" if avg is not None else "-"],
+                    ["Still open", str(len(data["orders"]) - len(closed))]],
+        "sections": [{
+            "heading": "By truck (averages per closed order)",
+            "columns": [_col("Truck", w=.7), _col("Requests", "int", .6),
+                        _col("Closed", "int", .55), _col("Open", "int", .5),
+                        *stage_cols,
+                        _col("Request to payment (h)", "dec1", 1.0),
+                        _col("Longest (h)", "dec1", .7),
+                        _col("Total downtime (days)", "dec1", .9),
+                        _col("Total paid", "money", .8)],
+            "rows": truck_rows,
+            "totals": ["Total", sum(r[1] for r in truck_rows), sum(r[2] for r in truck_rows),
+                       sum(r[3] for r in truck_rows), *[""] * n_stage,
+                       _hours(avg), "",
+                       round(sum(r[-2] for r in truck_rows), 1),
+                       sum(r[-1] for r in truck_rows)] if truck_rows else None,
+        }, {
+            "heading": "By work order",
+            "columns": [_col("WO #", w=.55), _col("Truck", w=.5), _col("Service type", w=.9),
+                        _col("Requested", w=1.05), _col("Paid", w=1.05), _col("Status", w=.9),
+                        *stage_cols,
+                        _col("Total (h)", "dec1", .7), _col("Final", "money", .7)],
+            "rows": order_rows,
+            "totals": None,
+        }],
+    }
+
+
+def build_inspections(db: Session, user: User, one: Vehicle | None, month: str | None) -> dict:
+    """A month of inspections per truck, week by week and item by item."""
+    now = utcnow()
+    y, m = _parse_month(month) if month else (now.year, now.month)
+    hist = inspection_history(db, user, y, m, one.id if one else None)
+    week_cols = [_col(w["label"], w=.8) for w in hist["weeks"]]
+
+    def week_text(c: dict) -> str:
+        if not c["total"]:
+            return ""
+        return f"{c['total']}" + (f" ({c['failed']} failed)" if c["failed"] else "")
+
+    def crit_text(c: dict) -> str:
+        parts = []
+        if c["ok"]:
+            parts.append(f"{c['ok']} ok")
+        if c["defect"]:
+            parts.append(f"{c['defect']} defect")
+        if c["skipped"]:
+            parts.append(f"{c['skipped']} skipped")
+        return ", ".join(parts)
+
+    def unit(t: dict) -> str:
+        return f"#{t['unit_number']}" if t["unit_number"] else "No truck"
+
+    tot = hist["totals"]
+    sections = [{
+        "heading": "Inspections per truck by week",
+        "columns": [_col("Truck", w=.7), *week_cols, _col("Total", "int", .5),
+                    _col("Passed", "int", .55), _col("Failed", "int", .55),
+                    _col("Defects", "int", .55), _col("Drivers", w=1.4)],
+        "rows": [[unit(t), *[week_text(w) for w in t["weeks"]], t["total"], t["passed"],
+                  t["failed"], t["defects"], ", ".join(t["drivers"])] for t in hist["trucks"]],
+        "totals": ["Total", *[""] * len(week_cols), tot["total"], tot["passed"],
+                   tot["failed"], tot["defects"], ""] if hist["trucks"] else None,
+    }]
+    for t in hist["trucks"]:
+        sections.append({
+            "heading": f"Truck {unit(t)} - checklist items by week",
+            "columns": [_col("Item", w=1.5), *week_cols, _col("OK", "int", .45),
+                        _col("Defect", "int", .5), _col("Skipped", "int", .55)],
+            "rows": [[c["label"], *[crit_text(w) for w in c["weeks"]],
+                      c["ok"], c["defect"], c["skipped"]] for c in t["criteria"]],
+            "totals": None,
+        })
+    return {
+        "title": "Inspection history" + (f" - Truck #{one.unit_number}" if one else ""),
+        "subtitle": f"{hist['month_label']} - pre-trip and post-trip inspections sent by drivers",
+        "summary": [["Inspections", str(tot["total"])], ["Passed", str(tot["passed"])],
+                    ["Failed", str(tot["failed"])], ["Trucks inspected", str(tot["trucks"])]],
+        "sections": sections,
+    }
+
+
 # ---------------------------------------------------------------- endpoints
 
 @router.get("")
@@ -337,19 +554,30 @@ def get_report(key: str,
                format: str = Query(default="json", pattern="^(json|xlsx|pdf)$"),
                vehicle_id: uuid.UUID | None = Query(default=None),
                period: str = Query(default="ytd", pattern="^(ytd|90|30|all)$"),
+               date_from: date | None = Query(default=None),
+               date_to: date | None = Query(default=None),
+               month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+               month_from: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+               month_to: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
                service_type: str | None = Query(
                    default=None,
                    pattern="^(repair|pm|inspection|roadside|towing|parking|truck_wash|order_parts)$"),
                user: User = Depends(fleet_user), db: Session = Depends(get_db)):
     one = _own_unit(db, user, vehicle_id)
+    rng = Range(period, date_from, date_to)
     if key == "loan":
         rep = build_loan(db, user, one)
     elif key == "maint":
-        rep = build_maint(db, user, one, period)
+        rep = build_maint(db, user, one, rng)
     elif key == "workorders":
-        rep = build_workorders(db, user, period, service_type)
+        rep = build_workorders(db, user, rng, service_type)
     elif key == "cost":
-        rep = build_cost(db, user)
+        rep = build_cost(db, user, _month_span(month_from, month_to)
+                         if (month_from or month_to) else None)
+    elif key == "breakdown":
+        rep = build_breakdown(db, user, one, rng, service_type)
+    elif key == "inspections":
+        rep = build_inspections(db, user, one, month)
     elif key == "compliance":
         rep = build_compliance(db, user)
     elif key == "drivers":

@@ -212,6 +212,14 @@ class Business(Base):
     # "scales", "atm", "restaurant", "roadside", "tire_change", "oil_change"].
     # Only amenities marked in the source feed are listed; None for ordinary shops.
     amenities: Mapped[list | None] = mapped_column(JSON)
+    # OEM truck dealerships imported from the dealer groups' own location pages
+    # (see app/data/oem_dealers.json). They show under the "OEM parts" facet.
+    is_oem_dealer: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False, index=True
+    )
+    # Makes carried at this location, e.g. ["Kenworth"] or ["Mack", "Volvo"].
+    oem_brands: Mapped[list | None] = mapped_column(JSON)
+    dealer_group: Mapped[str | None] = mapped_column(String(128))
 
     is_published: Mapped[bool] = mapped_column(Boolean, default=True, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

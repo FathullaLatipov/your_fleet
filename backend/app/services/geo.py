@@ -24,7 +24,8 @@ class SearchFilters:
     q: str | None = None
     category: str | None = None
     service_slug: str | None = None
-    biz_type: str | None = None  # "dealership" | "truck_stop" (Google business type)
+    biz_type: str | None = None  # "dealership" | "truck_stop" | "oem"
+    oem_brand: str | None = None  # with biz_type "oem": only dealers carrying this make
     state: str | None = None
     city: str | None = None
     zip_code: str | None = None
@@ -56,6 +57,7 @@ SELECT b.id, b.name, b.category, b.city, b.state, b.phone, b.lat, b.lng,
        b.google_rating, b.google_rating_count, b.google_primary_type,
        (b.google_photo_name IS NOT NULL) AS has_google_photo, b.views_count,
        b.is_truck_stop, b.amenities,
+       b.is_oem_dealer, b.oem_brands, b.dealer_group,
        (SELECT min(bs.standard_price_cents) FROM business_services bs
         WHERE bs.business_id = b.id AND bs.standard_price_cents IS NOT NULL
        ) AS price_from_cents,
@@ -159,6 +161,7 @@ def _apply_filters(f: SearchFilters, params: dict, conditions: list[str]) -> str
         conditions.append(
             "(b.name ILIKE :q OR b.city ILIKE :q"
             " OR coalesce(b.google_primary_type, '') ILIKE :q"
+            " OR coalesce(b.dealer_group, '') ILIKE :q"
             " OR EXISTS (SELECT 1 FROM business_services bsq"
             "            JOIN services sq ON sq.id = bsq.service_id"
             "            WHERE bsq.business_id = b.id AND sq.name ILIKE :q))"
@@ -171,6 +174,15 @@ def _apply_filters(f: SearchFilters, params: dict, conditions: list[str]) -> str
     # STM Tires locations, flagged on the row and carrying their own amenities.
     if f.biz_type == "truck_stop":
         conditions.append("b.is_truck_stop = true")
+    elif f.biz_type == "oem":
+        # OEM dealer branches imported from the dealer groups' location pages.
+        conditions.append("b.is_oem_dealer = true")
+        if f.oem_brand:
+            params["oem_brand"] = f.oem_brand
+            conditions.append(
+                "EXISTS (SELECT 1 FROM json_array_elements_text(b.oem_brands) AS ob"
+                " WHERE lower(ob) = lower(:oem_brand))"
+            )
     elif f.biz_type == "dealership":
         params["biz_type"] = "%dealer%"
         conditions.append("b.google_primary_type ILIKE :biz_type")

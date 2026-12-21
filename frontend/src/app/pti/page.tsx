@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
 import { Loader } from "@/components/Loader";
+import { PtiHistory } from "@/components/PtiHistory";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
@@ -169,6 +170,7 @@ function PtiInner() {
   const [list, setList] = useState<Pti[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "pre" | "post">("all");
+  const [view, setView] = useState<"latest" | "history">("latest");
   const [targetId, setTargetId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -194,6 +196,18 @@ function PtiInner() {
         </p>
       </div>
 
+      {/* Latest submissions, or the month-by-week history per truck */}
+      <div className="mt-4 inline-flex rounded-lg border border-line bg-mist p-0.5">
+        {([["latest", "Latest"], ["history", "History by truck"]] as const).map(([k, label]) => (
+          <button key={k} onClick={() => setView(k)}
+                  className={`rounded-md px-3.5 py-1.5 text-sm font-semibold transition-colors ${
+                    view === k ? "bg-panel text-ink shadow-sm" : "text-steel hover:text-ink"}`}>
+            {label}
+          </button>
+        ))}
+      </div>
+
+      {view === "history" ? <PtiHistory /> : (<>
       {/* Type filter */}
       <div className="mt-4 flex gap-1">
         {([["all", "All"], ["pre", "Pre-trip"], ["post", "Post-trip"]] as const).map(([k, label]) => (
@@ -224,6 +238,7 @@ function PtiInner() {
           {shown.map((p) => <PtiCard key={p.id} p={p} reload={load} autoOpen={p.id === targetId} />)}
         </div>
       )}
+      </>)}
     </div>
   );
 }

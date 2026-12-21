@@ -12,7 +12,9 @@ interface ReportMeta {
   key: string;
   name: string;
   desc: string;
-  filters: ("truck" | "period" | "service_type")[];
+  /* period = preset, one month or custom dates; months = a month range;
+     month = one month. */
+  filters: ("truck" | "period" | "service_type" | "months" | "month")[];
 }
 interface Catalog {
   reports: ReportMeta[];
@@ -40,6 +42,33 @@ const API_URL =
 
 const NUM_TYPES = new Set(["money", "int", "dec1"]);
 
+/* Per-card filter choices. `period` is a preset key from the catalog, or
+   "month" (one calendar month) / "custom" (from-to dates picked on a calendar). */
+interface Opts {
+  truck: string; period: string; serviceType: string;
+  month: string; from: string; to: string; monthFrom: string; monthTo: string;
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const ymd = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const ym = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
+
+function defaultOpts(): Opts {
+  const now = new Date();
+  return {
+    truck: "", period: "ytd", serviceType: "",
+    month: ym(now),
+    from: ymd(new Date(now.getFullYear(), now.getMonth(), 1)), to: ymd(now),
+    monthFrom: ym(new Date(now.getFullYear(), now.getMonth() - 5, 1)), monthTo: ym(now),
+  };
+}
+
+/* First and last day of a YYYY-MM month. */
+function monthBounds(month: string): [string, string] {
+  const [y, m] = month.split("-").map(Number);
+  return [`${month}-01`, `${month}-${pad(new Date(y, m, 0).getDate())}`];
+}
+
 function fmtCell(v: string | number | null, t: string): string {
   if (v == null || v === "") return "";
   if (t === "money" && typeof v === "number")
@@ -54,7 +83,8 @@ function ReportsInner() {
   const { user } = useAuth();
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [opts, setOpts] = useState<Record<string, { truck: string; period: string; serviceType: string }>>({});
+  const [opts, setOpts] = useState<Record<string, Opts>>({});
+  const [defaults] = useState(defaultOpts);
   const [preview, setPreview] = useState<{ key: string; rep: Report } | null>(null);
   const [busy, setBusy] = useState("");
   const previewRef = useRef<HTMLDivElement | null>(null);
@@ -74,14 +104,52 @@ function ReportsInner() {
     if (preview && previewRef.current) previewRef.current.scrollIntoView({ block: "start", behavior: "smooth" });
   }, [preview]);
 
-  const optFor = (key: string) => opts[key] ?? { truck: "", period: "ytd", serviceType: "" };
+  const optFor = (key: string): Opts => opts[key] ?? defaults;
+  const setOpt = (key: string, patch: Partial<Opts>) =>
+    setOpts((prev) => ({ ...prev, [key]: { ...(prev[key] ?? defaults), ...patch } }));
+
+  /* Why the chosen dates can't be sent yet, or null when they're fine. */
+  function dateProblem(r: ReportMeta): string | null {
+    const o = optFor(r.key);
+    if (r.filters.includes("period")) {
+      if (o.period === "month" && !o.month) return "Pick a month";
+      if (o.period === "custom") {
+        if (!o.from || !o.to) return "Pick both dates";
+        if (o.from > o.to) return "The start date is after the end date";
+      }
+    }
+    if (r.filters.includes("months")) {
+      if (!o.monthFrom || !o.monthTo) return "Pick both months";
+      if (o.monthFrom > o.monthTo) return "The first month is after the last month";
+    }
+    if (r.filters.includes("month") && !o.month) return "Pick a month";
+    return null;
+  }
 
   function queryFor(key: string): string {
     const o = optFor(key);
+    const meta = catalog?.reports.find((x) => x.key === key);
+    const has = (f: ReportMeta["filters"][number]) => meta?.filters.includes(f) ?? false;
     const qs = new URLSearchParams();
     if (o.truck) qs.set("vehicle_id", o.truck);
-    qs.set("period", o.period);
     if (o.serviceType) qs.set("service_type", o.serviceType);
+    if (has("period")) {
+      if (o.period === "month" && o.month) {
+        const [a, b] = monthBounds(o.month);
+        qs.set("date_from", a);
+        qs.set("date_to", b);
+      } else if (o.period === "custom") {
+        if (o.from) qs.set("date_from", o.from);
+        if (o.to) qs.set("date_to", o.to);
+      } else {
+        qs.set("period", o.period);
+      }
+    }
+    if (has("months")) {
+      qs.set("month_from", o.monthFrom);
+      qs.set("month_to", o.monthTo);
+    }
+    if (has("month")) qs.set("month", o.month);
     return qs.toString();
   }
 
@@ -150,7 +218,8 @@ function ReportsInner() {
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6">
       <p className="text-sm text-steel">
-        Pick a report, choose the trucks and dates, then download it as a PDF or an Excel file.
+        Pick a report, choose the trucks and dates (a preset, one month, or any dates on the
+        calendar), then download it as a PDF or an Excel file.
       </p>
       {error && <p className="mt-3 text-sm font-medium text-danger">{error}</p>}
 
@@ -232,6 +301,7 @@ function ReportsInner() {
       <div className="mt-5 grid gap-5 md:grid-cols-2">
         {catalog.reports.map((r) => {
           const o = optFor(r.key);
+          const problem = dateProblem(r);
           const trucks = r.key === "loan"
             ? catalog.trucks.filter((t) => t.financed)
             : catalog.trucks;
@@ -244,7 +314,7 @@ function ReportsInner() {
                   {r.filters.includes("truck") && (
                     <select className="field !w-auto !py-1.5 text-sm" aria-label="Truck filter"
                             value={o.truck}
-                            onChange={(e) => setOpts({ ...opts, [r.key]: { ...o, truck: e.target.value } })}>
+                            onChange={(e) => setOpt(r.key, { truck: e.target.value })}>
                       <option value="">{r.key === "loan" ? "All financed trucks" : "All trucks"}</option>
                       {trucks.map((t) => (
                         <option key={t.vehicle_id} value={t.vehicle_id}>#{t.unit_number}</option>
@@ -254,7 +324,7 @@ function ReportsInner() {
                   {r.filters.includes("service_type") && (
                     <select className="field !w-auto !py-1.5 text-sm" aria-label="Service type filter"
                             value={o.serviceType}
-                            onChange={(e) => setOpts({ ...opts, [r.key]: { ...o, serviceType: e.target.value } })}>
+                            onChange={(e) => setOpt(r.key, { serviceType: e.target.value })}>
                       <option value="">All service types</option>
                       {catalog.service_types.map((s) => (
                         <option key={s.key} value={s.key}>{s.label}</option>
@@ -264,24 +334,59 @@ function ReportsInner() {
                   {r.filters.includes("period") && (
                     <select className="field !w-auto !py-1.5 text-sm" aria-label="Period filter"
                             value={o.period}
-                            onChange={(e) => setOpts({ ...opts, [r.key]: { ...o, period: e.target.value } })}>
+                            onChange={(e) => setOpt(r.key, { period: e.target.value })}>
                       {catalog.periods.map((p) => (
                         <option key={p.key} value={p.key}>{p.label}</option>
                       ))}
+                      <option value="month">One month…</option>
+                      <option value="custom">Custom dates…</option>
                     </select>
+                  )}
+                  {r.filters.includes("period") && o.period === "month" && (
+                    <input type="month" className="field !w-auto !py-1.5 text-sm" aria-label="Month"
+                           value={o.month} max={defaults.month}
+                           onChange={(e) => setOpt(r.key, { month: e.target.value })} />
+                  )}
+                  {r.filters.includes("period") && o.period === "custom" && (
+                    <span className="flex flex-wrap items-center gap-1.5 text-sm text-steel">
+                      <input type="date" className="field !w-auto !py-1.5 text-sm" aria-label="From date"
+                             value={o.from} max={o.to || undefined}
+                             onChange={(e) => setOpt(r.key, { from: e.target.value })} />
+                      to
+                      <input type="date" className="field !w-auto !py-1.5 text-sm" aria-label="To date"
+                             value={o.to} min={o.from || undefined}
+                             onChange={(e) => setOpt(r.key, { to: e.target.value })} />
+                    </span>
+                  )}
+                  {r.filters.includes("months") && (
+                    <span className="flex flex-wrap items-center gap-1.5 text-sm text-steel">
+                      <input type="month" className="field !w-auto !py-1.5 text-sm" aria-label="First month"
+                             value={o.monthFrom} max={o.monthTo || undefined}
+                             onChange={(e) => setOpt(r.key, { monthFrom: e.target.value })} />
+                      to
+                      <input type="month" className="field !w-auto !py-1.5 text-sm" aria-label="Last month"
+                             value={o.monthTo} min={o.monthFrom || undefined}
+                             onChange={(e) => setOpt(r.key, { monthTo: e.target.value })} />
+                    </span>
+                  )}
+                  {r.filters.includes("month") && (
+                    <input type="month" className="field !w-auto !py-1.5 text-sm" aria-label="Month"
+                           value={o.month}
+                           onChange={(e) => setOpt(r.key, { month: e.target.value })} />
                   )}
                 </div>
               )}
-              <div className="mt-4 flex gap-2 pt-1">
-                <button className="btn-quiet !py-2 text-sm" disabled={busy !== ""}
+              {problem && <p className="mt-2 text-xs font-medium text-danger">{problem}</p>}
+              <div className="mt-auto flex gap-2 pt-4">
+                <button className="btn-quiet !py-2 text-sm" disabled={busy !== "" || problem !== null}
                         onClick={() => void showPreview(r.key)}>
                   {busy === `prev:${r.key}` ? "Building…" : "Preview"}
                 </button>
-                <button className="btn !py-2 text-sm" disabled={busy !== ""}
+                <button className="btn !py-2 text-sm" disabled={busy !== "" || problem !== null}
                         onClick={() => void download(r.key, "xlsx")}>
                   {busy === `${r.key}:xlsx` ? "…" : "Excel"}
                 </button>
-                <button className="btn-quiet !py-2 text-sm" disabled={busy !== ""}
+                <button className="btn-quiet !py-2 text-sm" disabled={busy !== "" || problem !== null}
                         onClick={() => void download(r.key, "pdf")}>
                   {busy === `${r.key}:pdf` ? "…" : "PDF"}
                 </button>

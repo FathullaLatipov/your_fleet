@@ -203,6 +203,9 @@ class BusinessListItem(ORMModel):
     views_count: int = 0
     is_truck_stop: bool = False
     amenities: list[str] | None = None
+    is_oem_dealer: bool = False
+    oem_brands: list[str] | None = None
+    dealer_group: str | None = None
     distance_miles: float | None = None
 
 
@@ -233,6 +236,9 @@ class BusinessDetailOut(ORMModel):
     views_count: int = 0
     is_truck_stop: bool = False
     amenities: list[str] | None = None
+    is_oem_dealer: bool = False
+    oem_brands: list[str] | None = None
+    dealer_group: str | None = None
     is_claimed: bool = False
     is_verified: bool = False
     services: list[BusinessServiceOut] = []

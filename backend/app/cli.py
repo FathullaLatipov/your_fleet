@@ -58,7 +58,7 @@ def cmd_enrich_google(args: argparse.Namespace) -> int:
     from app.services.google_places import enrich_businesses, make_default_search_fn
 
     try:
-        search_fn = make_default_search_fn(qps=args.qps)
+        search_fn = make_default_search_fn(qps=args.qps, with_hours=args.hours)
     except RuntimeError as e:
         print(str(e), file=sys.stderr)
         return 1
@@ -66,6 +66,7 @@ def cmd_enrich_google(args: argparse.Namespace) -> int:
         report = enrich_businesses(
             db, search_fn,
             limit=args.limit, stale_days=args.stale_days, dry_run=args.dry_run,
+            oem_only=args.oem_only,
         )
     print(json.dumps(report.as_dict(), indent=2))
     return 0
@@ -434,6 +435,29 @@ def cmd_seed_truck_stops(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_seed_oem_dealers(args: argparse.Namespace) -> int:
+    """Load OEM dealer branches (app/data/oem_dealers.json) into the directory.
+
+    An upsert: re-running after the file is refreshed updates branches in place
+    and never duplicates a shop that is already listed at the same spot.
+    """
+    from app.services.oem_dealers import load_records, seed_oem_dealers
+
+    records = load_records()
+    if not records:
+        print("app/data/oem_dealers.json is missing or empty", file=sys.stderr)
+        return 1
+    with SessionLocal() as db:
+        report = seed_oem_dealers(db, records)
+        if args.dry_run:
+            db.rollback()
+            print("[dry-run] nothing saved")
+        else:
+            db.commit()
+    print(json.dumps(report.as_dict(), indent=2))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="app.cli")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -452,6 +476,12 @@ def main() -> int:
                       help="Report counts; persist nothing")
     p_ts.set_defaults(func=cmd_seed_truck_stops)
 
+    p_oem = sub.add_parser("seed-oem-dealers",
+                           help="Load OEM truck dealer branches for the 'OEM parts' facet")
+    p_oem.add_argument("--dry-run", action="store_true",
+                       help="Report counts; persist nothing")
+    p_oem.set_defaults(func=cmd_seed_oem_dealers)
+
     p_g = sub.add_parser(
         "enrich-google",
         help="Fill google_rating/url from Places API (needs GOOGLE_PLACES_API_KEY)",
@@ -461,6 +491,10 @@ def main() -> int:
                      help="Re-check rows older than this (Google caching policy)")
     p_g.add_argument("--qps", type=float, default=5.0, help="Max requests per second")
     p_g.add_argument("--dry-run", action="store_true", help="Fetch and report, persist nothing")
+    p_g.add_argument("--hours", action="store_true",
+                     help="Also fetch opening hours (a pricier Places field; opt-in)")
+    p_g.add_argument("--oem-only", action="store_true",
+                     help="Only OEM dealer listings (pair with --hours to fill their hours)")
     p_g.set_defaults(func=cmd_enrich_google)
 
     p_s = sub.add_parser("sync-samsara",

@@ -171,6 +171,51 @@ TYPE_TO_CATEGORY = {
     "trailer_repair_shop": "truck_trailer",
 }
 
+# Opening hours are an Enterprise-tier field: requesting them raises the price of
+# every search call, so they are only asked for when a run opts in (--hours).
+HOURS_FIELD = ",places.regularOpeningHours.periods"
+
+_GOOGLE_DAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"]
+
+
+def hours_from_google(periods: list[dict] | None) -> dict | None:
+    """Google `regularOpeningHours.periods` -> our {"mon": [["07:00","19:00"]]}.
+
+    A period with no close is "open 24 hours"; one that runs past midnight is
+    split at midnight so each day only lists its own hours. None when Google
+    gave nothing usable — unknown hours are never shown as open.
+    """
+    if not periods:
+        return None
+    out: dict[str, list[list[str]]] = {}
+
+    def add(day: int, start: str, end: str) -> None:
+        if start != end:
+            out.setdefault(_GOOGLE_DAYS[day % 7], []).append([start, end])
+
+    for p in periods:
+        o, c = p.get("open") or {}, p.get("close")
+        if "day" not in o:
+            continue
+        start = f"{o.get('hour', 0):02d}:{o.get('minute', 0):02d}"
+        if not c:  # always open
+            for d in range(7):
+                add(d, "00:00", "24:00")
+            continue
+        end = f"{c.get('hour', 0):02d}:{c.get('minute', 0):02d}"
+        days = (c.get("day", o["day"]) - o["day"]) % 7
+        if days == 0 and end > start:
+            add(o["day"], start, end)
+        else:  # wraps past midnight (possibly several days)
+            add(o["day"], start, "24:00")
+            for d in range(1, max(days, 1)):
+                add(o["day"] + d, "00:00", "24:00")
+            add(o["day"] + max(days, 1), "00:00", end)
+    for spans in out.values():
+        spans.sort()
+    return out or None
+
+
 MAX_MATCH_DISTANCE_M = 400.0
 MIN_NAME_SIMILARITY = 0.45
 
@@ -187,6 +232,7 @@ class Candidate:
     primary_type: str | None = None        # snake_case key, e.g. tire_shop
     primary_type_label: str | None = None  # display name, e.g. "Tire shop"
     photo_name: str | None = None          # Places photo resource name
+    hours: dict | None = None              # only when the run asked for hours
 
 
 SearchFn = Callable[[str, float, float], list[Candidate]]
@@ -222,8 +268,9 @@ def pick_candidate(
     return best[1] if best else None
 
 
-def http_search_factory(api_key: str, qps: float = 5.0) -> SearchFn:
+def http_search_factory(api_key: str, qps: float = 5.0, with_hours: bool = False) -> SearchFn:
     """Real Places Text Search with QPS throttling and backoff on 429/5xx."""
+    field_mask = FIELD_MASK + (HOURS_FIELD if with_hours else "")
     client = httpx.Client(timeout=20)
     min_interval = 1.0 / max(qps, 0.1)
     last_call = 0.0
@@ -239,7 +286,7 @@ def http_search_factory(api_key: str, qps: float = 5.0) -> SearchFn:
                 SEARCH_URL,
                 headers={
                     "X-Goog-Api-Key": api_key,
-                    "X-Goog-FieldMask": FIELD_MASK,
+                    "X-Goog-FieldMask": field_mask,
                     "Content-Type": "application/json",
                 },
                 json={
@@ -274,6 +321,7 @@ def http_search_factory(api_key: str, qps: float = 5.0) -> SearchFn:
                     primary_type=p.get("primaryType"),
                     primary_type_label=(p.get("primaryTypeDisplayName") or {}).get("text"),
                     photo_name=((p.get("photos") or [{}])[0] or {}).get("name"),
+                    hours=hours_from_google((p.get("regularOpeningHours") or {}).get("periods")),
                 ))
             return out
         raise RuntimeError("Places API kept rate-limiting after retries")
@@ -306,6 +354,7 @@ def enrich_businesses(
     limit: int | None = None,
     stale_days: int = 30,
     dry_run: bool = False,
+    oem_only: bool = False,
 ) -> EnrichReport:
     """Enrich published businesses whose Google data is missing or stale.
 
@@ -320,6 +369,8 @@ def enrich_businesses(
         .where(or_(Business.google_synced_at.is_(None), Business.google_synced_at < cutoff))
         .order_by(Business.google_synced_at.asc().nulls_first(), Business.created_at)
     )
+    if oem_only:
+        q = q.where(Business.is_oem_dealer.is_(True))
     if limit:
         q = q.limit(limit)
     businesses = db.execute(q).scalars().all()
@@ -346,6 +397,9 @@ def enrich_businesses(
             if match.primary_type_label:
                 b.google_primary_type = match.primary_type_label[:64]
             b.google_photo_name = match.photo_name[:512] if match.photo_name else None
+            # Google's hours fill a gap only; hours a shop owner entered stay.
+            if match.hours and (not b.hours or b.owner_user_id is None):
+                b.hours = match.hours
             mapped = TYPE_TO_CATEGORY.get(match.primary_type or "")
             if mapped and b.category.value != mapped:
                 b.category = BusinessCategory(mapped)
@@ -364,11 +418,11 @@ def enrich_businesses(
     return report
 
 
-def make_default_search_fn(qps: float = 5.0) -> SearchFn:
+def make_default_search_fn(qps: float = 5.0, with_hours: bool = False) -> SearchFn:
     key = get_settings().google_places_api_key
     if not key:
         raise RuntimeError(
             "GOOGLE_PLACES_API_KEY is not set. Add it to backend/.env to enable "
             "Google enrichment; nothing is fetched or invented without it."
         )
-    return http_search_factory(key, qps=qps)
+    return http_search_factory(key, qps=qps, with_hours=with_hours)

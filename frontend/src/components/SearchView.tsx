@@ -34,7 +34,11 @@ interface Facets {
 const BIZ_TYPES: [key: string, label: string][] = [
   ["dealership", "Dealerships"],
   ["truck_stop", "Truck stops"],
+  ["oem", "OEM parts"],
 ];
+
+// Makes shown as a second row once "OEM parts" is picked.
+const OEM_BRANDS = ["Freightliner", "International", "Kenworth", "Mack", "Peterbilt", "Volvo", "Western Star"];
 
 const CHIP_FILTERS: [key: string, label: string, facet: keyof Facets][] = [
   ["partners", "Partners", "partners"],
@@ -95,6 +99,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
   const lng = params.get("lng");
   const category = params.get("category") ?? "";
   const bizType = params.get("biz_type") ?? "";
+  const oemBrand = bizType === "oem" ? (params.get("oem_brand") ?? "") : "";
   const radius = params.get("radius") ?? "50";
   const sort = params.get("sort") ?? "distance";
   const page = Math.max(1, Number(params.get("page") ?? "1"));
@@ -127,6 +132,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         category: category || undefined,
         service: params.get("service") ?? undefined,
         biz_type: bizType || undefined,
+        oem_brand: oemBrand || undefined,
         partner_only: flag("partners"),
         has_offer: flag("offers"),
         verified_only: flag("verified"),
@@ -157,6 +163,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
         category: category || undefined,
         service: params.get("service") ?? undefined,
         biz_type: bizType || undefined,
+        oem_brand: oemBrand || undefined,
         partner_only: flag("partners"),
         has_offer: flag("offers"),
         verified_only: flag("verified"),
@@ -295,7 +302,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               type="button"
               data-on={!bizType}
               aria-pressed={!bizType}
-              onClick={() => setParam({ biz_type: null })}
+              onClick={() => setParam({ biz_type: null, oem_brand: null })}
             >
               All
             </button>
@@ -305,12 +312,31 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                 type="button"
                 data-on={bizType === key}
                 aria-pressed={bizType === key}
-                onClick={() => setParam({ biz_type: key })}
+                onClick={() => setParam({ biz_type: key, oem_brand: null })}
               >
                 {label}
               </button>
             ))}
           </div>
+          {bizType === "oem" && (
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Truck make">
+              {["", ...OEM_BRANDS].map((brand) => (
+                <button
+                  key={brand || "all"}
+                  type="button"
+                  aria-pressed={oemBrand === brand}
+                  onClick={() => setParam({ oem_brand: brand || null })}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-semibold transition-colors ${
+                    oemBrand === brand
+                      ? "border-pine bg-pine text-white"
+                      : "border-line bg-panel text-steel hover:text-ink"
+                  }`}
+                >
+                  {brand || "All makes"}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 
@@ -343,7 +369,17 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
             </div>
           ) : items.length === 0 ? (
             <div className="p-6">
-              {bizType === "truck_stop" ? (
+              {bizType === "oem" ? (
+                <>
+                  <p className="display text-lg font-semibold">
+                    No {oemBrand ? `${oemBrand} ` : "OEM "}dealers in this area.
+                  </p>
+                  <p className="mt-1 text-sm text-steel">
+                    Try a wider radius or a nearby city{oemBrand ? ", or pick another make" : ""}.
+                    Switch back to <strong>All</strong> to see every shop.
+                  </p>
+                </>
+              ) : bizType === "truck_stop" ? (
                 <>
                   <p className="display text-lg font-semibold">No truck stops in this area.</p>
                   <p className="mt-1 text-sm text-steel">
@@ -439,6 +475,21 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                         <p className={`mt-0.5 text-xs font-medium ${status.kind === "open" ? "text-pine" : "text-danger"}`}>
                           {status.label}
                         </p>
+                      )}
+                      {b.is_oem_dealer && b.oem_brands && b.oem_brands.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {b.oem_brands.map((brand) => (
+                            <span
+                              key={brand}
+                              className="rounded bg-pine-wash px-1.5 py-0.5 text-[11px] font-semibold text-pine"
+                            >
+                              {brand}
+                            </span>
+                          ))}
+                          <span className="rounded bg-mist px-1.5 py-0.5 text-[11px] font-medium text-steel">
+                            OEM parts
+                          </span>
+                        </div>
                       )}
                       {b.amenities && b.amenities.length > 0 && (
                         <div className="mt-1 flex flex-wrap gap-1">

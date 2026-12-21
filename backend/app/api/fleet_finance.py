@@ -165,8 +165,11 @@ def monthly_costs(user: User = Depends(fleet_user), db: Session = Depends(get_db
     Loan and lease figures are the CURRENT monthly commitments applied to each
     month shown (no payment history is stored), and the UI labels them so.
     """
-    now = utcnow()
-    months = _last_months(now, 6)
+    return monthly_costs_for(db, user, _last_months(utcnow(), 6))
+
+
+def monthly_costs_for(db: Session, user: User, months: list[str]) -> dict:
+    """Same figures as /finance/monthly for an explicit list of YYYY-MM months."""
     repairs = {m: 0 for m in months}
 
     my_vehicles = {
