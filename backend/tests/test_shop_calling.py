@@ -98,3 +98,56 @@ def test_ensure_location_false_when_unresolvable(db, monkeypatch):
     wo = _wo(lat=None, lng=None, text="somewhere vague")
     assert discovery.ensure_location(db, wo) is False
     assert wo.location_lat is None
+
+
+# ---------------------------------------------------------------- Task 3: voice engine
+
+
+def _ctx(service_type=WorkOrderServiceType.TOWING, shop="Shop"):
+    from app.services.shop_calling.engine import CallContext
+    return CallContext(service_type=service_type, description="truck down, flat",
+                       ai_analysis=None, language="en", city="Dallas", state="TX",
+                       shop_name=shop)
+
+
+def test_mock_engine_deterministic_under_seed():
+    from app.services.shop_calling.engine import MockEngine
+    o1 = MockEngine(seed=7).call_shop("+15551230001", _ctx())
+    o2 = MockEngine(seed=7).call_shop("+15551230001", _ctx())
+    assert (o1.answered, o1.price_cents, o1.eta_minutes) == \
+           (o2.answered, o2.price_cents, o2.eta_minutes)
+
+
+def test_mock_engine_price_in_service_range_when_answered():
+    from app.services.shop_calling.engine import MockEngine
+    e = MockEngine(seed=1)
+    answered = 0
+    for i in range(60):
+        o = e.call_shop(f"+1555000{i:04d}", _ctx(WorkOrderServiceType.TOWING))
+        if o.answered:
+            answered += 1
+            assert 50000 <= o.price_cents <= 120000  # $500–$1200
+            assert 45 <= o.eta_minutes <= 90
+            assert o.eta_text
+        else:
+            assert o.price_cents is None and o.eta_minutes is None
+    assert answered > 0
+
+
+def test_mock_engine_can_return_no_answer():
+    from app.services.shop_calling.engine import MockEngine
+    e = MockEngine(seed=3)
+    outcomes = [e.call_shop(f"+1555111{i:04d}", _ctx()) for i in range(60)]
+    assert any(not o.answered for o in outcomes)
+
+
+def test_ringcentral_engine_not_implemented():
+    import pytest
+    from app.services.shop_calling.engine import RingCentralEngine
+    with pytest.raises(NotImplementedError):
+        RingCentralEngine().call_shop("+15550000000", _ctx())
+
+
+def test_get_engine_defaults_to_mock():
+    from app.services.shop_calling.engine import MockEngine, get_engine
+    assert isinstance(get_engine(SimpleNamespace(shop_call_engine="mock")), MockEngine)
