@@ -861,6 +861,10 @@ class WorkOrder(Base):
     # When the request came from a Telegram chat (the group/DM the driver used),
     # so booking confirmation + shop address can be posted back there.
     tg_chat_id: Mapped[int | None] = mapped_column(BigInteger)
+    # Phase 2 progressive shortlist: the Telegram message holding the AI-quote
+    # shortlist, edited in place as quotes arrive one call at a time. None until
+    # the first quote is posted.
+    tg_quotes_msg_id: Mapped[int | None] = mapped_column(BigInteger)
     # Assigned shop: a directory listing and/or a free-text name.
     business_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("businesses.id"))
     shop_name: Mapped[str | None] = mapped_column(String(255))
@@ -908,6 +912,11 @@ class WorkOrderQuote(Base):
         ForeignKey("work_order_calls.id")
     )
     rank: Mapped[int | None] = mapped_column(Integer)
+    # Phase 2: the fully itemized quote the AI collected on the call — part $,
+    # delivery $/ETA, labor, diagnostic, tax, total, in-stock, earliest date,
+    # warranty. `total_cents` is mirrored into `price_cents` so ranking is
+    # unchanged; the full breakdown is kept for display. None for manual quotes.
+    breakdown: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     __table_args__ = (CheckConstraint("price_cents IS NULL OR price_cents >= 0",
@@ -937,6 +946,13 @@ class WorkOrderCall(Base):
     outcome: Mapped[dict | None] = mapped_column()  # {price_cents, eta_minutes, notes}
     llm_usd: Mapped[float | None] = mapped_column(Float)
     tts_chars: Mapped[int | None] = mapped_column(Integer)
+    # Phase 2 (real calls): where the recorded audio is stored (None when the
+    # shop objected and the partial recording was deleted, or for the mock
+    # engine), the ElevenLabs voice id used, the call language, and the STT cost.
+    recording_path: Mapped[str | None] = mapped_column(String(255))
+    voice: Mapped[str | None] = mapped_column(String(64))
+    language: Mapped[str | None] = mapped_column(String(8))
+    stt_usd: Mapped[float | None] = mapped_column(Float)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

@@ -29,6 +29,18 @@ def test_workordercall_table_and_quote_columns_exist():
         assert c in quote_cols, c
 
 
+def test_phase2_columns_exist():
+    """Phase 2 async path: itemized-quote breakdown, call recording/voice/lang/
+    stt cost, and the Telegram message id used for the progressive shortlist."""
+    from app.models import WorkOrder, WorkOrderCall, WorkOrderQuote
+
+    assert "breakdown" in WorkOrderQuote.__table__.columns.keys()
+    call_cols = set(WorkOrderCall.__table__.columns.keys())
+    for c in ("recording_path", "voice", "language", "stt_usd"):
+        assert c in call_cols, c
+    assert "tg_quotes_msg_id" in WorkOrder.__table__.columns.keys()
+
+
 # ---------------------------------------------------------------- Task 2: discovery
 
 from types import SimpleNamespace  # noqa: E402
