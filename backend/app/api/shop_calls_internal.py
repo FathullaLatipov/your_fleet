@@ -11,9 +11,12 @@ no-op, so a voice-service retry never double-inserts a quote.
 """
 from __future__ import annotations
 
+import hmac
+import secrets
 import uuid
+from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -61,7 +64,8 @@ def _require_voice_auth(authorization: str | None = Header(default=None)) -> Non
     token = ""
     if authorization and authorization.lower().startswith("bearer "):
         token = authorization[7:].strip()
-    if not expected or token != expected:
+    # Constant-time compare so a wrong token can't be recovered by timing.
+    if not expected or not hmac.compare_digest(token.encode(), expected.encode()):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Unauthorized")
 
 
@@ -157,3 +161,49 @@ def post_result(call_id: uuid.UUID, body: ShopCallResultIn,
 
     db.commit()
     return {"ok": True, "status": call.status.value}
+
+
+# --------------------------------------------------------- recording upload
+
+MAX_CALL_RECORDING_BYTES = 25 * 1024 * 1024
+
+
+def _media_dir() -> Path:
+    d = Path(get_settings().media_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _sniff_audio(head: bytes) -> tuple[str, str] | None:
+    """Return (ext, content type) for WAV or MP3, else None."""
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav", "audio/wav"
+    if head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return "mp3", "audio/mpeg"
+    return None
+
+
+@router.put("/{call_id}/recording")
+async def put_recording(call_id: uuid.UUID, file: UploadFile,
+                        _flag: None = Depends(_require_enabled),
+                        _auth: None = Depends(_require_voice_auth),
+                        db: Session = Depends(get_db)):
+    """Store the recorded-call audio and set WorkOrderCall.recording_path. The
+    voice-service omits this entirely when the shop objected and the partial
+    recording was deleted — a settled call with no recording is normal."""
+    call = db.get(WorkOrderCall, call_id)
+    if call is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Call not found")
+    data = await file.read(MAX_CALL_RECORDING_BYTES + 1)
+    if len(data) > MAX_CALL_RECORDING_BYTES:
+        raise HTTPException(413, "Recording exceeds the size limit")
+    sniffed = _sniff_audio(data[:16])
+    if sniffed is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "Only WAV or MP3 audio is accepted")
+    ext, _ctype = sniffed
+    filename = f"call-{secrets.token_hex(16)}.{ext}"
+    (_media_dir() / filename).write_bytes(data)
+    call.recording_path = filename
+    db.commit()
+    return {"recording_path": filename}

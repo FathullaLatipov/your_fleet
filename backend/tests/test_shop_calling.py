@@ -630,3 +630,65 @@ def test_result_retry_on_terminal_call_is_noop(client, db, monkeypatch):
     # a retried callback for the now-terminal call must not insert a 2nd quote
     assert client.post(f"{RESULT}/{call.id}/result", headers=_auth(), json=body).status_code == 200
     assert db.query(WorkOrderQuote).filter_by(work_order_id=wo.id).count() == 1
+
+
+# ------------------------------------------- Phase 2: recording upload (Task 5)
+
+def _wav_bytes():
+    # Minimal RIFF/WAVE header + a little payload.
+    return b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00" + b"\x00" * 24
+
+
+def test_recording_upload_stores_and_sets_path(client, db, monkeypatch, tmp_path):
+    from app.config import get_settings
+    _enable(monkeypatch, voice_service_token="secret")
+    monkeypatch.setattr(get_settings(), "media_dir", str(tmp_path))
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.put(f"{RESULT}/{call.id}/recording", headers=_auth(),
+                   files={"file": ("rec.wav", _wav_bytes(), "audio/wav")})
+    assert r.status_code == 200, r.text
+    db.refresh(call)
+    assert call.recording_path
+    assert (tmp_path / call.recording_path).is_file()
+
+
+def test_recording_upload_bad_bearer(client, db, monkeypatch):
+    _enable(monkeypatch, voice_service_token="secret")
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.put(f"{RESULT}/{call.id}/recording", headers=_auth("nope"),
+                   files={"file": ("rec.wav", _wav_bytes(), "audio/wav")})
+    assert r.status_code == 401
+
+
+def test_recording_upload_unknown_call_404(client, db, monkeypatch):
+    import uuid as uu
+    _enable(monkeypatch, voice_service_token="secret")
+    r = client.put(f"{RESULT}/{uu.uuid4()}/recording", headers=_auth(),
+                   files={"file": ("rec.wav", _wav_bytes(), "audio/wav")})
+    assert r.status_code == 404
+
+
+def test_recording_upload_rejects_non_audio(client, db, monkeypatch):
+    _enable(monkeypatch, voice_service_token="secret")
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.put(f"{RESULT}/{call.id}/recording", headers=_auth(),
+                   files={"file": ("x.txt", b"not audio at all", "text/plain")})
+    assert r.status_code == 422
+
+
+def test_recording_upload_rejects_oversize(client, db, monkeypatch):
+    from app.api import shop_calls_internal as sci
+    _enable(monkeypatch, voice_service_token="secret")
+    monkeypatch.setattr(sci, "MAX_CALL_RECORDING_BYTES", 8)  # tiny cap
+    u, _ = _fleet(client, db)
+    wo = _wo_for(db, u.id)
+    call = _queued_call(db, wo)
+    r = client.put(f"{RESULT}/{call.id}/recording", headers=_auth(),
+                   files={"file": ("rec.wav", _wav_bytes(), "audio/wav")})
+    assert r.status_code == 413
