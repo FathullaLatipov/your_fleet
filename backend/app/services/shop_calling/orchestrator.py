@@ -26,6 +26,7 @@ from app.models import (
     WorkOrderStatus,
     utcnow,
 )
+from app.services import ringcentral as rc_line
 from app.services.shop_calling.discovery import ensure_location, find_candidate_shops
 from app.services.shop_calling.engine import CallContext, get_engine
 from app.services.shop_calling.ranking import rank_quotes
@@ -223,6 +224,9 @@ def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
         select(WorkOrderCall.business_id).where(WorkOrderCall.work_order_id == wo.id)
     ).scalars().all())
     base = callback_base.rstrip("/")
+    # The carrier's own RingCentral line (Profile → Integrations). None → the
+    # voice edge falls back to its default line, or the dial fails closed.
+    sip = rc_line.line_creds_for_owner(db, wo.owner_user_id)
     dispatched = 0
     for cand in candidates:
         if cand.business_id in already:
@@ -238,7 +242,7 @@ def _dispatch_to_candidates(db: Session, wo: WorkOrder, candidates, *,
         try:
             dispatch_call(call_id=str(call.id), phone=cand.phone,
                           context=_build_call_context(db, wo, cand),
-                          callback_url=callback_url, settings=settings)
+                          callback_url=callback_url, settings=settings, sip=sip)
             dispatched += 1
         except VoiceDispatchError:
             call.status = WorkOrderCallStatus.FAILED

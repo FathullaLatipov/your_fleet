@@ -4,6 +4,8 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
+import httpx
+
 from voice_service import callback, edge_client
 from voice_service.config import Settings
 
@@ -28,6 +30,10 @@ class Job:
     callback_url: str
     record: bool
     lang: str
+    # The carrier's own RingCentral SIP line, snake_case keys (domain, outbound_proxy,
+    # username, password, authorization_id). Secret: kept out of repr() and never logged.
+    # None -> the edge uses its default line.
+    sip: dict | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -87,9 +93,22 @@ async def process_next(store: JobStore, settings: Settings) -> None:
     if job is None:
         return
     try:
-        await edge_client.dial(settings.edge_dial_url, settings.voice_service_token, job.call_id, job.phone)
-    except Exception:
-        log.warning("dial failed call_id=%s", call_id)
+        await edge_client.dial(
+            settings.edge_dial_url,
+            settings.voice_service_token,
+            job.call_id,
+            job.phone,
+            sip=job.sip,
+        )
+    except Exception as exc:
+        # Status code or exception class only: never the message, which could carry the
+        # request (and so the SIP password).
+        reason = (
+            exc.response.status_code
+            if isinstance(exc, httpx.HTTPStatusError)
+            else type(exc).__name__
+        )
+        log.warning("dial failed call_id=%s reason=%s", call_id, reason)
         store.discard(call_id)
         try:
             token = settings.voice_service_token

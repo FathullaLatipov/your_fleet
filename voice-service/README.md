@@ -10,8 +10,9 @@ YourFleet AI shop-calling voice service. Two processes:
 
 > **Shipped wired to a mock softphone. Running anything in this repo does not place a real
 > call.** The backend defaults to `SHOP_CALL_ENGINE=mock` (no voice-service involved), the
-> compose services are opt-in (`--profile voice`), and the edge refuses to start without the
-> five `SIP_INFO_*` values, which are not in the repo. Real dialing is the rollout-2a gate
+> compose services are opt-in (`--profile voice`), and the edge has no SIP line unless the
+> five `SIP_INFO_*` values (its optional default line, not in the repo) are set or the backend
+> sends a carrier's own line in `POST /calls` `sip`. Real dialing is the rollout-2a gate
 > below.
 
 ## Env vars
@@ -36,10 +37,12 @@ Edge tests (the SIP layer is faked in the tests):
     npm ci
     npm test            # and: npm run typecheck
 
-The edge process itself (`npm start`) registers a real SIP device, so it exits at startup
-unless all `SIP_INFO_*` are set. To exercise the end-to-end flow without telephony, leave the
-backend on `SHOP_CALL_ENGINE=mock`; the Python/edge test suites cover the `/stream` session
-and the bridge against fakes.
+The edge process itself (`npm start`) registers a real SIP device as its default line when all
+five `SIP_INFO_*` are set (a registration failure is logged, not fatal); without them it starts
+with no default line and `/dial` answers 503 unless the request carries `sip` (a carrier's own
+line, registered on demand, revoked after 10 min idle). To exercise the end-to-end flow
+without telephony, leave the backend on `SHOP_CALL_ENGINE=mock`; the Python/edge test suites
+cover the `/stream` session and the bridge against fakes.
 
 ## Docker / compose
 

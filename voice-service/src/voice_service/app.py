@@ -18,8 +18,10 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from voice_service import callback
 from voice_service.config import Settings
@@ -33,13 +35,40 @@ log = logging.getLogger(__name__)
 LANGUAGES = ("uz", "en", "ru")
 
 
+class SipInfo(BaseModel):
+    """The carrier's own RingCentral SIP line (from Profile -> Integrations). Secret: the
+    password is a SecretStr and inputs are hidden from validation error text. Shape checks
+    beyond length are the edge's job (it answers 400 and the call fails safe)."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    domain: str = Field(min_length=1, max_length=253)
+    outbound_proxy: str = Field(min_length=1, max_length=259)  # host:port
+    username: str = Field(min_length=1, max_length=64)
+    password: SecretStr = Field(min_length=1, max_length=256)
+    authorization_id: str = Field(min_length=1, max_length=64)
+
+    def as_job_sip(self) -> dict:
+        return {
+            "domain": self.domain,
+            "outbound_proxy": self.outbound_proxy,
+            "username": self.username,
+            "password": self.password.get_secret_value(),
+            "authorization_id": self.authorization_id,
+        }
+
+
 class CallIn(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     call_id: str
     phone_e164: str
     context: dict
     callback_url: str
     record: bool = False
     lang: str = "en"
+    # None -> the edge dials from its default line (or refuses if it has none).
+    sip: SipInfo | None = Field(default=None, repr=False)
 
 
 def call_settings(settings: Settings, lang: str = "en") -> Settings:
@@ -70,6 +99,16 @@ def create_app(
     app.state.store = store
     app.state.settings = settings
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        # FastAPI's default 422 echoes each offending `input` back, which for `sip` would
+        # include the SIP password. Report where and why only.
+        detail = [
+            {"loc": list(e.get("loc", ())), "msg": e.get("msg", ""), "type": e.get("type", "")}
+            for e in exc.errors()
+        ]
+        return JSONResponse(status_code=422, content={"detail": detail})
+
     def require_auth(authorization: str | None = Header(default=None)) -> None:
         expected = f"Bearer {settings.voice_service_token}"
         if not settings.voice_service_token or not hmac.compare_digest(
@@ -91,6 +130,7 @@ def create_app(
                 callback_url=body.callback_url,
                 record=body.record,
                 lang=body.lang,
+                sip=body.sip.as_job_sip() if body.sip is not None else None,
             )
         )
         return {"call_id": body.call_id}

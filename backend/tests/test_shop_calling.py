@@ -373,9 +373,9 @@ class _CaptureDispatch:
         self.calls = []
         self.fail = fail
 
-    def __call__(self, *, call_id, phone, context, callback_url, settings):
+    def __call__(self, *, call_id, phone, context, callback_url, settings, sip=None):
         self.calls.append({"call_id": call_id, "phone": phone,
-                           "context": context, "callback_url": callback_url})
+                           "context": context, "callback_url": callback_url, "sip": sip})
         if self.fail:
             from app.services.shop_calling.voice_client import VoiceDispatchError
             raise VoiceDispatchError("unreachable")
@@ -402,6 +402,42 @@ def test_dispatch_creates_queued_rows_and_posts_one_job_per_candidate(db, monkey
     assert all(c["callback_url"]
                == f"https://api.example.com/api/internal/shop-calls/{c['call_id']}/result"
                for c in cap.calls)
+
+
+def test_dispatch_carries_owners_ringcentral_line(db, monkeypatch):
+    import json as _json
+
+    from app.models import Integration
+    from app.services import crypto
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    wo = _make_wo(db)
+    creds = {"domain": "sip.ringcentral.com", "outbound_proxy": "sip20.ringcentral.com:5096",
+             "username": "13475550226", "password": "pw", "authorization_id": "8025"}
+    db.add(Integration(owner_user_id=wo.owner_user_id, provider="ringcentral",
+                       status="connected",
+                       token_encrypted=crypto.encrypt(_json.dumps({**creds, "device_id": "222"}))))
+    db.commit()
+
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert [c["sip"] for c in cap.calls] == [creds]
+
+
+def test_dispatch_without_ringcentral_line_sends_no_sip(db, monkeypatch):
+    from app.models import Integration
+    from app.services.shop_calling import orchestrator
+    cap = _CaptureDispatch()
+    monkeypatch.setattr(orchestrator, "dispatch_call", cap)
+    _shop(db, "Tire A", 32.82, -96.80, BusinessCategory.TIRE, "(214) 555-5001")
+    wo = _make_wo(db)
+    # a disconnected/errored row is not a line
+    db.add(Integration(owner_user_id=wo.owner_user_id, provider="ringcentral", status="error"))
+    db.commit()
+
+    orchestrator.dispatch_quote_calls(db, wo.id, callback_base="https://api.example.com")
+    assert [c["sip"] for c in cap.calls] == [None]
 
 
 def test_dispatch_context_includes_carrier_name_from_owner(db, monkeypatch):

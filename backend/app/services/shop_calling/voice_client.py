@@ -16,9 +16,13 @@ class VoiceDispatchError(RuntimeError):
 
 def dispatch_call(*, call_id: str, phone: str, context: dict,
                   callback_url: str, settings, record: bool = True,
-                  lang: str = "en", timeout: float = 10.0) -> None:
+                  lang: str = "en", timeout: float = 10.0,
+                  sip: dict | None = None) -> None:
     """POST a single call job to the voice-service. Raises VoiceDispatchError on
-    any transport/HTTP failure (the caller marks that call FAILED and moves on)."""
+    any transport/HTTP failure (the caller marks that call FAILED and moves on).
+
+    `sip` = the carrier's own RingCentral line (domain, outbound_proxy, username,
+    password, authorization_id); omitted → the voice edge's default line."""
     base = (getattr(settings, "voice_service_url", "") or "").rstrip("/")
     if not base:
         raise VoiceDispatchError("voice_service_url is not configured")
@@ -26,6 +30,8 @@ def dispatch_call(*, call_id: str, phone: str, context: dict,
         "call_id": call_id, "phone_e164": phone, "context": context,
         "callback_url": callback_url, "record": record, "lang": lang,
     }
+    if sip:
+        payload["sip"] = sip
     headers = {"Authorization": f"Bearer {settings.voice_service_token}"}
     try:
         r = httpx.post(f"{base}/calls", json=payload, headers=headers, timeout=timeout)

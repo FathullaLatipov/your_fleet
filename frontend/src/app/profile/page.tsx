@@ -7,7 +7,15 @@ import { AppShell } from "@/components/AppShell";
 import { Loader } from "@/components/Loader";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
-import { RC_CHANGE_EVENT, rcPhoneEnabled, setRcPhoneEnabled } from "@/lib/ringcentral";
+import {
+  RC_CHANGE_EVENT,
+  type RcLine,
+  disconnectRcLine,
+  getRcLine,
+  rcPhoneEnabled,
+  setRcPhoneEnabled,
+  startRcLineConnect,
+} from "@/lib/ringcentral";
 
 interface Integration {
   provider: string;
@@ -255,7 +263,129 @@ function RingCentralSection() {
         Works per browser. Each teammate turns it on and signs into their own RingCentral — nothing
         is shared between accounts.
       </p>
+
+      <RingCentralLineBlock />
     </section>
+  );
+}
+
+/* "••••1234 · Desk phone" — masked digits in mono, like the Samsara token. */
+function RcLineName({ line }: { line: Pick<RcLine, "phone_last4" | "device_name"> }) {
+  const digits = line.phone_last4 ? <span className="font-mono">••••{line.phone_last4}</span> : null;
+  const name = line.device_name?.trim() || null;
+  if (!digits && !name) return <>your RingCentral line</>;
+  return <>{digits}{digits && name ? " · " : ""}{name}</>;
+}
+
+/* AI shop calling line: the carrier signs into their own RingCentral once and
+   the server stores the SIP line of their Existing Phone device, so AI calls
+   to shops go out from their number. Separate from the phone widget above. */
+function RingCentralLineBlock() {
+  const [line, setLine] = useState<RcLine | null>(null);
+  const [loadErr, setLoadErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState<"" | "connect" | "disconnect">("");
+  const [err, setErr] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    getRcLine()
+      .then((l) => { setLine(l); setLoadErr(null); })
+      .catch((e) => setLoadErr(e instanceof Error ? e.message : "Couldn't load the calling line"));
+  }, []);
+  useEffect(() => { load(); }, [load]);
+
+  // Back button from RingCentral can restore this page from the bfcache with
+  // the button still saying "Redirecting…" — re-enable it.
+  useEffect(() => {
+    const onShow = (e: PageTransitionEvent) => { if (e.persisted) setBusy(""); };
+    window.addEventListener("pageshow", onShow);
+    return () => window.removeEventListener("pageshow", onShow);
+  }, []);
+
+  const connect = async () => {
+    setBusy("connect"); setErr(null);
+    try {
+      await startRcLineConnect(); // navigates away on success; keep the busy state
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : "Couldn't start RingCentral sign-in");
+      setBusy("");
+    }
+  };
+  const disconnect = async () => {
+    setBusy("disconnect"); setErr(null);
+    try { await disconnectRcLine(); load(); }
+    catch (e) { setErr(e instanceof Error ? e.message : "Couldn't disconnect"); }
+    finally { setBusy(""); }
+  };
+
+  const connectBtn = (label: string, quiet = false) => (
+    <button onClick={connect} disabled={busy !== ""} className={`${quiet ? "btn-quiet" : "btn"} !py-1.5 text-sm`}>
+      {busy === "connect" ? "Redirecting…" : label}
+    </button>
+  );
+
+  let pill: React.ReactNode = null;
+  if (line?.configured) {
+    pill = line.status === "connected"
+      ? <span className="ml-2 rounded-full bg-pine-wash px-2 py-0.5 text-xs font-semibold text-pine">Connected</span>
+      : line.status === "error"
+        ? <span className="ml-2 rounded-full bg-danger-wash px-2 py-0.5 text-xs font-semibold text-danger">Needs attention</span>
+        : <span className="ml-2 rounded-full bg-mist px-2 py-0.5 text-xs font-semibold text-steel">Not connected</span>;
+  }
+
+  return (
+    <div className="mt-4 border-t border-line pt-4">
+      <p className="text-sm font-semibold">AI shop calling line{pill}</p>
+      <p className="mt-0.5 text-sm text-steel">
+        When AI calls repair shops for your work orders, the call goes out from your own RingCentral
+        number — shops see your caller ID and the minutes bill to your RingCentral.
+      </p>
+
+      {loadErr ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <p className="text-sm text-steel">Couldn&apos;t load the calling line status.</p>
+          <button onClick={() => { setLoadErr(null); setLine(null); load(); }} className="btn-quiet !py-1.5 text-sm">
+            Try again
+          </button>
+        </div>
+      ) : line === null ? (
+        <p className="mt-3 text-sm text-faint">Loading…</p>
+      ) : !line.configured ? (
+        <p className="mt-3 rounded-lg border border-dashed border-line bg-mist/50 px-4 py-3 text-sm text-steel">
+          Not set up on this server yet.
+        </p>
+      ) : line.status === "connected" ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-mist/40 p-3">
+          <div className="min-w-0">
+            <p className="text-sm font-semibold">
+              Calls go out from <RcLineName line={line} />
+            </p>
+            <p className="mt-0.5 text-xs text-steel">Connected {ago(line.connected_at)}</p>
+          </div>
+          <div className="flex shrink-0 gap-2">
+            {connectBtn("Reconnect", true)}
+            <button onClick={disconnect} disabled={busy !== ""} className="btn-danger !py-1.5 text-sm">
+              {busy === "disconnect" ? "Disconnecting…" : "Disconnect"}
+            </button>
+          </div>
+        </div>
+      ) : line.status === "error" ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-danger/30 bg-danger-wash/40 p-3">
+          <p className="min-w-0 text-sm text-danger">
+            {line.last_error || "The RingCentral line stopped working. Reconnect to fix it."}
+          </p>
+          <div className="shrink-0">{connectBtn("Reconnect")}</div>
+        </div>
+      ) : (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+          <p className="min-w-0 flex-1 text-xs text-steel">
+            Needs an Existing Phone device on your RingCentral user — sign in as a RingCentral admin.
+          </p>
+          <div className="shrink-0">{connectBtn("Connect with RingCentral")}</div>
+        </div>
+      )}
+
+      {err && <p className="mt-3 text-sm font-medium text-danger">{err}</p>}
+    </div>
   );
 }
 

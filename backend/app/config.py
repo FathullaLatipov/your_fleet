@@ -60,6 +60,15 @@ class Settings(BaseSettings):
     # paths fail closed (web → 503, Telegram → "not configured" notice) when
     # unset, rather than trusting a request Host header (SSRF / token-exfil).
     public_api_base: str = ""
+    # "Sign in with RingCentral" (Profile → Integrations): each carrier connects
+    # its OWN RingCentral; we read the SIP creds of their Existing Phone device
+    # and their AI shop calls go out from their number. Needs a RingCentral
+    # developer app (auth-code flow, server-side client secret, ReadAccounts).
+    # redirect_uri empty → <frontend_url>/integrations/ringcentral/callback.
+    ringcentral_client_id: str = ""
+    ringcentral_client_secret: str = ""
+    ringcentral_server_url: str = "https://platform.ringcentral.com"
+    ringcentral_redirect_uri: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
