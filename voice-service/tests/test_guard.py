@@ -1,0 +1,49 @@
+from voice_service.speech.guard import backchannel, is_repeat_loop, stray, unclear, unfinished
+
+
+def test_listening_noises_are_not_turns():
+    assert backchannel("Ha.") and backchannel("Xo‘p, xo'p") and backchannel("ha, rahmat")
+    assert backchannel("Alo.") and backchannel("Allo, allo")  # "are you there?"
+    assert not backchannel("Soat to'rtda")  # a real answer said over the agent
+    assert not backchannel("Ha, narxi qancha?") and not backchannel("")
+
+
+def test_a_greeting_out_of_nowhere_is_stray():
+    assert stray("Assalomu alaykum.") and stray("Va alaykum assalom!") and stray("...")
+    assert not stray("Assalomu alaykum, men Aziz, narxini bilmoqchiydim.")
+    assert not stray("Rahmat.")
+    assert stray("Vaalaykum assalom.") and stray("Valaykum assalom") and stray("Alaykum assalom")
+
+
+def test_a_pause_mid_sentence_is_unfinished():
+    assert unfinished("Ha, savolim shundan iboratki,", stt_punctuates=False)
+    assert unfinished("Xo'p, misol uchun", stt_punctuates=False)
+    assert unfinished("I was going to say that and", stt_punctuates=False)
+    # Without a full stop, only once the STT has shown it punctuates.
+    assert unfinished("Qarang, men sizga yigirma beshinchi trakimni", stt_punctuates=True)
+    assert not unfinished("Bizda o'n beshta trak bor", stt_punctuates=False)
+    assert not unfinished("Men o'zim qilyapman.", stt_punctuates=True)
+    assert not unfinished("Qaysi kompaniyadan dedingiz?", stt_punctuates=True)
+    assert not unfinished("", stt_punctuates=True)
+
+
+def test_uzbek_words_in_an_english_call_are_unclear():
+    assert unclear("to'qson to'qqiz to'qson.", "en")
+    assert unclear("Nine seven ming to'qqiz yuz.", "en")
+    assert not unclear("Nine, seven, nine, nine, zero.", "en")
+    assert not unclear("I do it i do it for myself.", "en")
+    assert not unclear("Yes, I have.", "en")
+    assert not unclear("Call me at nine o'clock.", "en")
+    # A bilingual caller answering in Uzbek is understood, not re-asked.
+    assert not unclear("Yo'q, spell qila olmayman.", "en")
+
+
+def test_uzbek_call_keeps_uzbek_words():
+    assert not unclear("To'qson yetti.", "uz")
+
+
+def test_repeat_loop():
+    loop = "Just so I can have the phone. " * 5
+    assert is_repeat_loop(loop)
+    assert unclear(loop, "uz")
+    assert not is_repeat_loop("Yes. Yes, I have two trucks.")

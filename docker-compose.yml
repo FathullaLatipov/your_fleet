@@ -45,6 +45,18 @@ services:
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-lite-latest}
+      # Driver AI shop-calling (Phase 1 flag + mock) and Phase 2 (real calls via
+      # the Node voice-service). Keep SHOP_CALL_ENGINE=mock until the voice-
+      # service is live; set it to "ringcentral" to switch on real calls.
+      SHOP_CALL_ENABLED: ${SHOP_CALL_ENABLED:-false}
+      SHOP_CALL_ENGINE: ${SHOP_CALL_ENGINE:-mock}
+      SHOP_CALL_MAX_SHOPS: ${SHOP_CALL_MAX_SHOPS:-5}
+      VOICE_SERVICE_URL: ${VOICE_SERVICE_URL:-http://yourfleet-voice:8080}
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      SHOP_CALL_ALLOWLIST: ${SHOP_CALL_ALLOWLIST:-}
+      SHOP_CALL_CALLING_HOURS: ${SHOP_CALL_CALLING_HOURS:-}
+      SHOP_CALL_MAX_CALL_S: ${SHOP_CALL_MAX_CALL_S:-180}
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-}
       ENVIRONMENT: production
       MEDIA_DIR: /app/media
     ports:
@@ -98,6 +110,18 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       FRONTEND_URL: ${FRONTEND_URL:-https://your-fleet.vercel.app}
+      # Shop-calling: the bot's "Find shops (AI quotes)" button dials via the
+      # same engine. PUBLIC_API_BASE lets the voice-service post results back to
+      # the API (the bot process has no request to derive it from).
+      SHOP_CALL_ENABLED: ${SHOP_CALL_ENABLED:-false}
+      SHOP_CALL_ENGINE: ${SHOP_CALL_ENGINE:-mock}
+      SHOP_CALL_MAX_SHOPS: ${SHOP_CALL_MAX_SHOPS:-5}
+      VOICE_SERVICE_URL: ${VOICE_SERVICE_URL:-http://yourfleet-voice:8080}
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      SHOP_CALL_ALLOWLIST: ${SHOP_CALL_ALLOWLIST:-}
+      SHOP_CALL_CALLING_HOURS: ${SHOP_CALL_CALLING_HOURS:-}
+      SHOP_CALL_MAX_CALL_S: ${SHOP_CALL_MAX_CALL_S:-180}
+      PUBLIC_API_BASE: ${PUBLIC_API_BASE:-}
       ENVIRONMENT: production
       # Walk-around videos sent to the bot are written here; the api serves them
       # from the same volume, so both must point at the same mount.
@@ -105,6 +129,68 @@ services:
     volumes:
       - yourfleet_media:/app/media
 
+  # --- Driver AI shop-calling voice stack (Phase 2) -------------------------------
+  # Opt-in: `docker compose --profile voice up -d --build`. Not started by default.
+  # The backend only uses it when SHOP_CALL_ENGINE=ringcentral (default: mock).
+  # Neither service publishes a host port: the voice service is reachable by api /
+  # telegram-bot on the default network, the edge only by the voice service on the
+  # private `voice` network (POST /dial must never be internet-reachable: toll fraud).
+
+  # Conversation brain: POST /calls (intake), WS /stream (session), GET /health.
+  yourfleet-voice:
+    profiles: ["voice"]
+    build:
+      context: ./voice-service
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      EDGE_DIAL_URL: ${EDGE_DIAL_URL:-http://yourfleet-voice-edge:8787/dial}
+      RECORDINGS_DIR: ${RECORDINGS_DIR:-/data/recordings}
+      CALL_LANGUAGE: ${CALL_LANGUAGE:-en}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-claude-sonnet-5-5}
+      STT_PROVIDER: ${STT_PROVIDER:-azure}
+      AZURE_SPEECH_KEY: ${AZURE_SPEECH_KEY:-}
+      AZURE_SPEECH_REGION: ${AZURE_SPEECH_REGION:-}
+      AZURE_SPEECH_ENDPOINT: ${AZURE_SPEECH_ENDPOINT:-}
+      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
+      ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
+      ELEVENLABS_MODEL: ${ELEVENLABS_MODEL:-eleven_v4_turbo}
+      PHONE_MAX_CALL_S: ${PHONE_MAX_CALL_S:-180}
+    volumes:
+      - yourfleet_voice_recordings:/data/recordings
+    networks:
+      - default
+      - voice
+
+  # RingCentral SIP softphone bridge: POST /dial -> SIP call <-> WS to yourfleet-voice.
+  # Exits at startup without the SIP_INFO_* values (owner-provided, rollout 2a).
+  yourfleet-voice-edge:
+    profiles: ["voice"]
+    build:
+      context: ./voice-service/edge
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - yourfleet-voice
+    environment:
+      VOICE_SERVICE_WS: ${VOICE_SERVICE_WS:-ws://yourfleet-voice:8080}
+      VOICE_SERVICE_TOKEN: ${VOICE_SERVICE_TOKEN:-}
+      SIP_INFO_DOMAIN: ${SIP_INFO_DOMAIN:-}
+      SIP_INFO_OUTBOUND_PROXY: ${SIP_INFO_OUTBOUND_PROXY:-}
+      SIP_INFO_USERNAME: ${SIP_INFO_USERNAME:-}
+      SIP_INFO_PASSWORD: ${SIP_INFO_PASSWORD:-}
+      SIP_INFO_AUTHORIZATION_ID: ${SIP_INFO_AUTHORIZATION_ID:-}
+      EDGE_HOST: 0.0.0.0
+      EDGE_PORT: "8787"
+    networks:
+      - voice
+
+networks:
+  voice:
+
 volumes:
   yourfleet_pgdata:
   yourfleet_media:
+  yourfleet_voice_recordings:
