@@ -57,6 +57,13 @@ services:
       SHOP_CALL_CALLING_HOURS: ${SHOP_CALL_CALLING_HOURS:-}
       SHOP_CALL_MAX_CALL_S: ${SHOP_CALL_MAX_CALL_S:-180}
       PUBLIC_API_BASE: ${PUBLIC_API_BASE:-}
+      # "Sign in with RingCentral" (Profile → Integrations): each carrier's AI
+      # shop calls go out from their own RingCentral line. Unset → the Connect
+      # button shows "not set up on this server yet".
+      RINGCENTRAL_CLIENT_ID: ${RINGCENTRAL_CLIENT_ID:-}
+      RINGCENTRAL_CLIENT_SECRET: ${RINGCENTRAL_CLIENT_SECRET:-}
+      RINGCENTRAL_SERVER_URL: ${RINGCENTRAL_SERVER_URL:-https://platform.ringcentral.com}
+      RINGCENTRAL_REDIRECT_URI: ${RINGCENTRAL_REDIRECT_URI:-}
       ENVIRONMENT: production
       MEDIA_DIR: /app/media
     ports:
@@ -165,7 +172,8 @@ services:
       - voice
 
   # RingCentral SIP softphone bridge: POST /dial -> SIP call <-> WS to yourfleet-voice.
-  # Exits at startup without the SIP_INFO_* values (owner-provided, rollout 2a).
+  # Each call normally carries the carrier's own line (Sign in with RingCentral);
+  # SIP_INFO_* is an optional default line for calls that carry none.
   yourfleet-voice-edge:
     profiles: ["voice"]
     build:

@@ -701,6 +701,25 @@ class SamsaraAccountOut(BaseModel):
     connected_at: datetime | None = None
 
 
+class RingCentralLineOut(BaseModel):
+    """The carrier's own RingCentral line for AI shop calls. Never carries SIP creds."""
+    configured: bool            # False → the server has no RingCentral app set up
+    status: str                 # connected | error | disconnected
+    device_name: str | None = None
+    phone_last4: str | None = None
+    last_error: str | None = None
+    connected_at: datetime | None = None
+
+
+class RingCentralStartOut(BaseModel):
+    authorize_url: str
+
+
+class RingCentralCallbackIn(BaseModel):
+    code: str = Field(min_length=1, max_length=4096)
+    state: str = Field(min_length=1, max_length=4096)
+
+
 # ---------------------------------------------------------------- telegram PTI
 
 class LinkCodeIn(BaseModel):

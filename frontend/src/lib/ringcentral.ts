@@ -7,6 +7,8 @@
 // Profile → Integrations (or taps a Call button), so visitors who don't use it
 // never pull a third-party script.
 
+import { api } from "./api";
+
 const ENABLED_KEY = "yf_rc_phone";
 const ADAPTER_ID = "rc-embeddable-adapter";
 export const RC_CHANGE_EVENT = "yf-rc-change";
@@ -100,4 +102,50 @@ export function rcCall(rawNumber: string): boolean {
   };
   attempt();
   return true;
+}
+
+/* ---- AI shop-calling line (per carrier, "Sign in with RingCentral") ------
+   Separate from the Embeddable phone above: here the carrier signs into their
+   own RingCentral once and the server pulls the SIP details of their Existing
+   Phone device, so AI calls to shops go out from THEIR number. The browser
+   never sees those SIP details — only the masked summary below. */
+
+
+export interface RcLine {
+  configured: boolean; // false → RingCentral sign-in isn't set up on this server
+  status: "connected" | "error" | "disconnected";
+  device_name: string | null;
+  phone_last4: string | null;
+  last_error: string | null;
+  connected_at: string | null;
+}
+
+export function getRcLine(): Promise<RcLine> {
+  return api<RcLine>("/api/integrations/ringcentral/line");
+}
+
+/* Starts the RingCentral sign-in: asks the server for the authorize URL, then
+   leaves the app for RingCentral. Resolves only if navigation didn't happen. */
+export async function startRcLineConnect(): Promise<void> {
+  const { authorize_url } = await api<{ authorize_url: string }>(
+    "/api/integrations/ringcentral/oauth/start",
+    { method: "POST" },
+  );
+  if (typeof authorize_url !== "string" || !authorize_url.startsWith("https://")) {
+    throw new Error("RingCentral sign-in isn't available right now");
+  }
+  window.location.href = authorize_url;
+}
+
+/* Finishes the sign-in on the callback page. The code is single-use and lives
+   60 s, so this is called right away; it must never be logged or shown. */
+export function finishRcLineConnect(code: string, state: string): Promise<RcLine> {
+  return api<RcLine>("/api/integrations/ringcentral/oauth/callback", {
+    method: "POST",
+    body: { code, state },
+  });
+}
+
+export function disconnectRcLine(): Promise<void> {
+  return api<void>("/api/integrations/ringcentral/line", { method: "DELETE" });
 }

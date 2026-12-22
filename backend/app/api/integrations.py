@@ -12,16 +12,21 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db import get_db
 from app.models import Integration, User, UserRole, utcnow
 from app.schemas import (
     IntegrationOut,
     IntegrationTokenIn,
+    RingCentralCallbackIn,
+    RingCentralLineOut,
+    RingCentralStartOut,
     SamsaraAccountIn,
     SamsaraAccountOut,
 )
 from app.security import require_roles
 from app.services import crypto
+from app.services import ringcentral as rc
 from app.services import samsara as samsara_svc
 
 router = APIRouter(prefix="/api/integrations", tags=["integrations"])
@@ -164,6 +169,65 @@ def delete_samsara_account(account_id: uuid.UUID, owner: User = Depends(owner_us
     if row is not None and row.owner_user_id == owner.id and row.provider == "samsara":
         db.delete(row)
         db.commit()
+
+
+# -------- RingCentral: the carrier's own line for AI shop calls ("Sign in with RingCentral")
+# The generic PUT /{provider} below keeps rejecting raw RingCentral tokens: a line
+# is only ever created from the OAuth callback, from the user's own sign-in.
+
+def _line_out(row: Integration | None) -> RingCentralLineOut:
+    configured = rc.is_configured(get_settings())
+    if row is None:
+        return RingCentralLineOut(configured=configured, status="disconnected")
+    return RingCentralLineOut(
+        configured=configured, status=row.status, device_name=row.label,
+        phone_last4=row.token_last4, last_error=row.last_error,
+        connected_at=row.connected_at)
+
+
+@router.get("/ringcentral/line", response_model=RingCentralLineOut)
+def ringcentral_line(owner: User = Depends(owner_user), db: Session = Depends(get_db)):
+    return _line_out(rc.line_row(db, owner.id))
+
+
+@router.post("/ringcentral/oauth/start", response_model=RingCentralStartOut)
+def ringcentral_start(owner: User = Depends(owner_user)):
+    settings = get_settings()
+    if not rc.is_configured(settings):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "RingCentral isn't set up on this server yet.")
+    return RingCentralStartOut(
+        authorize_url=rc.authorize_url(settings, rc.make_state(settings, owner.id)))
+
+
+@router.post("/ringcentral/oauth/callback", response_model=RingCentralLineOut)
+def ringcentral_callback(body: RingCentralCallbackIn, owner: User = Depends(owner_user),
+                         db: Session = Depends(get_db)):
+    settings = get_settings()
+    if not rc.is_configured(settings):
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "RingCentral isn't set up on this server yet.")
+    if not rc.verify_state(settings, body.state, owner.id):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            "This RingCentral sign-in link expired. Please connect again.")
+    try:
+        line = rc.fetch_sip_line(settings, body.code)
+    except rc.RingCentralError as e:
+        # A failed reconnect never breaks a line that already works.
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from None
+    row = rc.save_line(db, owner.id, line)
+    db.commit()
+    db.refresh(row)
+    return _line_out(row)
+
+
+@router.delete("/ringcentral/line", status_code=status.HTTP_204_NO_CONTENT)
+def ringcentral_disconnect(owner: User = Depends(owner_user), db: Session = Depends(get_db)):
+    for row in db.execute(select(Integration).where(
+            Integration.owner_user_id == owner.id,
+            Integration.provider == rc.PROVIDER)).scalars().all():
+        db.delete(row)
+    db.commit()
 
 
 @router.put("/{provider}", response_model=IntegrationOut)

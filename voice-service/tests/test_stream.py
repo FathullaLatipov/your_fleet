@@ -395,7 +395,7 @@ async def test_worker_blocks_until_the_session_finalizes(monkeypatch):
     add_job(store)
     dialed = []
 
-    async def fake_dial(url, token, call_id, phone):
+    async def fake_dial(url, token, call_id, phone, *, sip=None):
         dialed.append(call_id)
 
     monkeypatch.setattr(edge_client, "dial", fake_dial)
@@ -446,7 +446,7 @@ async def test_worker_await_times_out_so_a_dead_call_cannot_wedge_the_queue(monk
     store = JobStore()
     add_job(store)
 
-    async def fake_dial(url, token, call_id, phone):
+    async def fake_dial(url, token, call_id, phone, *, sip=None):
         pass
 
     monkeypatch.setattr(edge_client, "dial", fake_dial)
