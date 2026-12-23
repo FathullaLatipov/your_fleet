@@ -177,11 +177,16 @@ def _apply_filters(f: SearchFilters, params: dict, conditions: list[str]) -> str
     elif f.biz_type == "oem":
         # OEM dealer branches imported from the dealer groups' location pages.
         conditions.append("b.is_oem_dealer = true")
-        if f.oem_brand:
-            params["oem_brand"] = f.oem_brand
+        # One make or a comma-separated family ("Kenworth,Peterbilt"): any of them matches.
+        makes = [m.strip().lower() for m in (f.oem_brand or "").split(",") if m.strip()]
+        if makes:
+            names = []
+            for i, make in enumerate(makes):
+                params[f"oem_brand_{i}"] = make
+                names.append(f":oem_brand_{i}")
             conditions.append(
                 "EXISTS (SELECT 1 FROM json_array_elements_text(b.oem_brands) AS ob"
-                " WHERE lower(ob) = lower(:oem_brand))"
+                f" WHERE lower(ob) IN ({', '.join(names)}))"
             )
     elif f.biz_type == "dealership":
         params["biz_type"] = "%dealer%"

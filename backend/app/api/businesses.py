@@ -124,8 +124,9 @@ def search(
     service: str | None = Query(default=None, max_length=64,
                                 description="Service catalog slug, e.g. tires"),
     biz_type: str | None = Query(default=None, pattern="^(dealership|truck_stop|oem)$"),
-    oem_brand: str | None = Query(default=None, max_length=32,
-                                  description="With biz_type=oem: a make, e.g. Kenworth"),
+    oem_brand: str | None = Query(default=None, max_length=96,
+                                  description="With biz_type=oem: a make, or several"
+                                              " separated by commas, e.g. Kenworth,Peterbilt"),
     state: str | None = Query(default=None, max_length=2),
     partner_only: bool = False,
     verified_only: bool = False,
@@ -188,8 +189,9 @@ def search_map(
     category: str | None = None,
     service: str | None = Query(default=None, max_length=64),
     biz_type: str | None = Query(default=None, pattern="^(dealership|truck_stop|oem)$"),
-    oem_brand: str | None = Query(default=None, max_length=32,
-                                  description="With biz_type=oem: a make, e.g. Kenworth"),
+    oem_brand: str | None = Query(default=None, max_length=96,
+                                  description="With biz_type=oem: a make, or several"
+                                              " separated by commas, e.g. Kenworth,Peterbilt"),
     state: str | None = Query(default=None, max_length=2),
     partner_only: bool = False,
     verified_only: bool = False,

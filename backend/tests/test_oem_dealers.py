@@ -69,6 +69,11 @@ class TestSearchFacet:
 
         r = client.get("/api/search", params={"biz_type": "oem", "oem_brand": "kenworth"}).json()
         assert [i["name"] for i in r["items"]] == [DENVER["name"]]
+        # A make family: either make matches
+        r = client.get("/api/search", params={"biz_type": "oem", "oem_brand": "Kenworth,Peterbilt"}).json()
+        assert {i["name"] for i in r["items"]} == {DALLAS["name"], DENVER["name"]}
+        r = client.get("/api/search", params={"biz_type": "oem", "oem_brand": "Volvo, Mack"}).json()
+        assert r["total"] == 0
         # The map layer follows the same filter
         pts = client.get("/api/search/map", params={"biz_type": "oem"}).json()["items"]
         assert {p["name"] for p in pts} == {DALLAS["name"], DENVER["name"]}

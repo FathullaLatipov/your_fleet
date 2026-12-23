@@ -38,7 +38,8 @@ const BIZ_TYPES: [key: string, label: string][] = [
 ];
 
 // Makes shown as a second row once "OEM parts" is picked.
-const OEM_BRANDS = ["Freightliner", "International", "Kenworth", "Mack", "Peterbilt", "Volvo", "Western Star"];
+/* Makes are filtered as families: sister brands share dealers and parts counters. */
+const OEM_FAMILIES = ["Freightliner,Western Star", "Volvo,Mack", "Kenworth,Peterbilt", "International"];
 
 const CHIP_FILTERS: [key: string, label: string, facet: keyof Facets][] = [
   ["partners", "Partners", "partners"],
@@ -320,7 +321,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
           </div>
           {bizType === "oem" && (
             <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Truck make">
-              {["", ...OEM_BRANDS].map((brand) => (
+              {["", ...OEM_FAMILIES].map((brand) => (
                 <button
                   key={brand || "all"}
                   type="button"
@@ -332,7 +333,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
                       : "border-line bg-panel text-steel hover:text-ink"
                   }`}
                 >
-                  {brand || "All makes"}
+                  {brand.replace(/,/g, " / ") || "All makes"}
                 </button>
               ))}
             </div>
@@ -372,7 +373,7 @@ function SearchPageInner({ heightClass = "h-[calc(100vh-3.5rem)]" }: { heightCla
               {bizType === "oem" ? (
                 <>
                   <p className="display text-lg font-semibold">
-                    No {oemBrand ? `${oemBrand} ` : "OEM "}dealers in this area.
+                    No {oemBrand ? `${oemBrand.replace(/,/g, " / ")} ` : "OEM "}dealers in this area.
                   </p>
                   <p className="mt-1 text-sm text-steel">
                     Try a wider radius or a nearby city{oemBrand ? ", or pick another make" : ""}.
