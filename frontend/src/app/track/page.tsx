@@ -6,7 +6,7 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 
 import { AppShell } from "@/components/AppShell";
 import { Loader } from "@/components/Loader";
-import type { LovesStop, TruckPos } from "@/components/TrackMap";
+import type { StopBrand, TruckPos, TruckStop } from "@/components/TrackMap";
 import { api } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 
@@ -15,11 +15,16 @@ const TrackMap = dynamic(() => import("@/components/TrackMap"), {
   loading: () => <div className="flex h-full items-center justify-center text-faint">Loading map…</div>,
 });
 
-interface LovesData {
+interface StopData {
   source: string;
   count: number;
-  locations: LovesStop[];
+  locations: Omit<TruckStop, "brand">[];
 }
+
+const BRANDS: Record<StopBrand, { label: string; logo: string; typical: string }> = {
+  loves: { label: "Love's", logo: "/brands/loves.png", typical: "Love's Travel Stop" },
+  ta: { label: "TA", logo: "/brands/ta.png", typical: "TA Travel Center" },
+};
 
 /* Great-circle distance in miles (haversine). */
 function miles(aLat: number, aLng: number, bLat: number, bLng: number): number {
@@ -43,43 +48,51 @@ function ago(iso: string | null): string {
 
 const LIST_CAP = 300;
 
-/* Small orange "L" badge — same mark Love's gets on the map. */
-function LovesBadge({ className = "h-7 w-7 text-xs" }: { className?: string }) {
+/* The chain's logo — same mark the stop gets on the map. */
+function BrandBadge({ brand, className = "h-7 w-7" }: { brand: StopBrand; className?: string }) {
   return (
-    <span className={`grid shrink-0 place-items-center rounded-full bg-cta font-extrabold text-white shadow-sm ${className}`}>
-      L
-    </span>
+    // eslint-disable-next-line @next/next/no-img-element
+    <img src={BRANDS[brand].logo} alt={BRANDS[brand].label}
+         className={`shrink-0 rounded-md border border-line bg-white object-contain shadow-sm ${className}`} />
   );
 }
 
 /* Amenities standard to the Love's Travel Stop format (the chain we filtered
    to). Per-store extras vary, so the panel labels these as typical. */
-const AMENITIES: { label: string; icon: React.ReactNode }[] = [
-  { label: "Truck Parking", icon: <path d="M5 4h14v16H5zM9 16V9h3.5a2.5 2.5 0 0 1 0 5H9" /> },
-  { label: "Maintenance", icon: <path d="M14 7a4 4 0 0 1-5 5l-5 5 2 2 5-5a4 4 0 0 0 5-5z" /> },
-  { label: "ATM", icon: <path d="M3 6h18v12H3zM3 10h18" /> },
-  { label: "Scales", icon: <path d="M12 3v18M6 7h12M6 7l-3 6a3 3 0 0 0 6 0zM18 7l-3 6a3 3 0 0 0 6 0z" /> },
-  { label: "Pet Area", icon: <path d="M6 13a3 3 0 0 0-3 3 2 2 0 0 0 2 2h14a2 2 0 0 0 2-2 3 3 0 0 0-3-3M7 9v.01M12 7v.01M17 9v.01" /> },
-  { label: "Laundry", icon: <path d="M5 3h14v18H5zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM8 6h.01M11 6h.01" /> },
-  { label: "Overnight", icon: <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /> },
-  { label: "Shower", icon: <path d="M12 3s5 6 5 10a5 5 0 0 1-10 0c0-4 5-10 5-10z" /> },
-  { label: "WiFi", icon: <path d="M5 12a10 10 0 0 1 14 0M8 15a6 6 0 0 1 8 0M12 18h.01" /> },
-  { label: "Restaurant", icon: <path d="M7 3v8M5 3v4a2 2 0 0 0 4 0V3M7 11v10M16 3c-2 0-3 2-3 5s1 4 3 4v9" /> },
+const AMENITIES: { key: string; label: string; icon: React.ReactNode }[] = [
+  { key: "truck_parking", label: "Truck Parking", icon: <path d="M5 4h14v16H5zM9 16V9h3.5a2.5 2.5 0 0 1 0 5H9" /> },
+  { key: "maintenance", label: "Maintenance", icon: <path d="M14 7a4 4 0 0 1-5 5l-5 5 2 2 5-5a4 4 0 0 0 5-5z" /> },
+  { key: "atm", label: "ATM", icon: <path d="M3 6h18v12H3zM3 10h18" /> },
+  { key: "scales", label: "Scales", icon: <path d="M12 3v18M6 7h12M6 7l-3 6a3 3 0 0 0 6 0zM18 7l-3 6a3 3 0 0 0 6 0z" /> },
+  { key: "pet_area", label: "Pet Area", icon: <path d="M6 13a3 3 0 0 0-3 3 2 2 0 0 0 2 2h14a2 2 0 0 0 2-2 3 3 0 0 0-3-3M7 9v.01M12 7v.01M17 9v.01" /> },
+  { key: "laundry", label: "Laundry", icon: <path d="M5 3h14v18H5zM12 17a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM8 6h.01M11 6h.01" /> },
+  { key: "overnight", label: "Overnight", icon: <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" /> },
+  { key: "shower", label: "Shower", icon: <path d="M12 3s5 6 5 10a5 5 0 0 1-10 0c0-4 5-10 5-10z" /> },
+  { key: "wifi", label: "WiFi", icon: <path d="M5 12a10 10 0 0 1 14 0M8 15a6 6 0 0 1 8 0M12 18h.01" /> },
+  { key: "restaurant", label: "Restaurant", icon: <path d="M7 3v8M5 3v4a2 2 0 0 0 4 0V3M7 11v10M16 3c-2 0-3 2-3 5s1 4 3 4v9" /> },
+  { key: "tire_change", label: "Tires", icon: <path d="M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" /> },
+  { key: "oil_change", label: "Oil Change", icon: <path d="M12 3s5 6 5 10a5 5 0 0 1-10 0c0-4 5-10 5-10zM9.5 14a2.5 2.5 0 0 0 2.5 2.5" /> },
+  { key: "roadside", label: "Roadside", icon: <path d="M3 17h13V8H3zM16 11h3l2 3v3h-5M7 20a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM17.5 20a2 2 0 1 0 0-4 2 2 0 0 0 0 4z" /> },
 ];
+/* Love's has no per-store list in our data: show the chain's standard set. */
+const LOVES_TYPICAL = ["truck_parking", "maintenance", "atm", "scales", "pet_area", "laundry",
+                       "overnight", "shower", "wifi", "restaurant"];
 
 function TrackInner() {
   const { user } = useAuth();
   const params = useSearchParams();
   const [trucks, setTrucks] = useState<TruckPos[] | null>(null);
-  const [loves, setLoves] = useState<LovesStop[]>([]);
+  const [loves, setLoves] = useState<TruckStop[]>([]);
   const [lovesSource, setLovesSource] = useState<string>("");
+  const [ta, setTa] = useState<TruckStop[]>([]);
+  const [brandFilter, setBrandFilter] = useState<"" | StopBrand>("");
   const [selectedId, setSelectedId] = useState<string | null>(params.get("truck"));
 
   const [tab, setTab] = useState<"map" | "list">("map");
   const [query, setQuery] = useState("");
   const [stateFilter, setStateFilter] = useState("");
   const [sort, setSort] = useState<"nearest" | "name">("nearest");
-  const [station, setStation] = useState<LovesStop | null>(null); // opened Love's detail
+  const [station, setStation] = useState<TruckStop | null>(null); // opened stop detail
   const [stationTab, setStationTab] = useState<"info" | "amenities">("info");
   const [copied, setCopied] = useState(false);
 
@@ -96,25 +109,37 @@ function TrackInner() {
   useEffect(() => {
     fetch("/data/loves-locations.json")
       .then((r) => (r.ok ? r.json() : null))
-      .then((d: LovesData | null) => {
-        if (d) { setLoves(d.locations); setLovesSource(d.source); }
+      .then((d: StopData | null) => {
+        if (d) { setLoves(d.locations.map((s) => ({ ...s, brand: "loves" as const }))); setLovesSource(d.source); }
+      })
+      .catch(() => {});
+    fetch("/data/ta-locations.json")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: StopData | null) => {
+        if (d) setTa(d.locations.map((s) => ({ ...s, brand: "ta" as const })));
       })
       .catch(() => {});
   }, []);
+
+  // Everything the map draws: both chains, or just the one picked in the toolbar.
+  const stops = useMemo(
+    () => (brandFilter === "loves" ? loves : brandFilter === "ta" ? ta : [...loves, ...ta]),
+    [loves, ta, brandFilter],
+  );
 
   const selected = trucks?.find((t) => t.id === selectedId) ?? null;
 
   // States present in the data, for the filter dropdown.
   const states = useMemo(() => {
     const set = new Set<string>();
-    for (const s of loves) if (s.state) set.add(s.state.toUpperCase());
+    for (const s of stops) if (s.state) set.add(s.state.toUpperCase());
     return [...set].sort();
-  }, [loves]);
+  }, [stops]);
 
   // Search + state filter + sort, with distance from the selected truck.
   const stations = useMemo(() => {
     const q = query.trim().toLowerCase();
-    let rows = loves;
+    let rows = stops;
     if (stateFilter) rows = rows.filter((s) => (s.state ?? "").toUpperCase() === stateFilter);
     if (q) {
       rows = rows.filter((s) =>
@@ -132,7 +157,7 @@ function TrackInner() {
         `${a.s.state ?? "zz"}${a.s.city ?? ""}`.localeCompare(`${b.s.state ?? "zz"}${b.s.city ?? ""}`));
     }
     return withD;
-  }, [loves, query, stateFilter, sort, selected]);
+  }, [stops, query, stateFilter, sort, selected]);
 
   if (trucks === null) return <div className="p-10"><Loader /></div>;
 
@@ -141,17 +166,17 @@ function TrackInner() {
 
   // One station row, shared by both tabs. Opens our own detail panel
   // (centers the map there too) instead of jumping to Google Maps.
-  const StationRow = ({ s, d }: { s: LovesStop; d: number | null }) => {
+  const StationRow = ({ s, d }: { s: TruckStop; d: number | null }) => {
     const where = [s.city, s.state].filter(Boolean).join(", ");
     const active = station?.lat === s.lat && station?.lng === s.lng;
     return (
       <button type="button" onClick={() => { setStation(s); setStationTab("info"); }}
               className={`flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm transition-colors ${
                 active ? "bg-panel shadow-(--shadow-card)" : "hover:bg-panel/60"}`}>
-        <LovesBadge />
+        <BrandBadge brand={s.brand} />
         <span className="min-w-0 flex-1">
-          <span className="font-medium">{s.name.replace(/^Love's ?/, "") || "Love's"}</span>
-          <span className="block text-xs text-faint">{where || "Love's Travel Stop"}</span>
+          <span className="font-medium">{s.brand === "loves" ? (s.ref ? `Love's #${s.ref}` : "Love's") : s.name}</span>
+          <span className="block text-xs text-faint">{where || BRANDS[s.brand].typical}</span>
         </span>
         {d != null && (
           <span className="shrink-0 rounded bg-cta/10 px-1.5 py-0.5 text-xs font-semibold text-cta">
@@ -162,14 +187,17 @@ function TrackInner() {
     );
   };
 
-  // Detail panel for an opened Love's stop — our own "tab about that truck stop".
+  // Detail panel for an opened stop — our own "tab about that truck stop".
   const stationMiles = station && selected
     ? Math.round(miles(selected.lat, selected.lng, station.lat, station.lng)) : null;
   const StationDetail = () => {
     if (!station) return null;
     const where = [station.city, station.state].filter(Boolean).join(", ");
-    const title = station.ref ? `Love's #${station.ref}` : "Love's Travel Stop";
-    const address = [station.street, where].filter(Boolean).join(", ");
+    const isTa = station.brand === "ta";
+    const title = isTa ? station.name : station.ref ? `Love's #${station.ref}` : "Love's Travel Stop";
+    const address = [station.street, [where, station.zip].filter(Boolean).join(" ")].filter(Boolean).join(", ");
+    const have = new Set(isTa ? station.amenities ?? [] : LOVES_TYPICAL);
+    const amenities = AMENITIES.filter((a) => have.has(a.key));
     const gmaps = selected
       ? `https://www.google.com/maps/dir/${selected.lat},${selected.lng}/${station.lat},${station.lng}`
       : `https://www.google.com/maps/search/?api=1&query=${station.lat},${station.lng}`;
@@ -189,7 +217,7 @@ function TrackInner() {
         <div className="card flex max-h-[calc(100%-1.5rem)] flex-col overflow-hidden p-0 shadow-(--shadow-lift)">
           {/* Header */}
           <div className="flex items-center gap-3 border-b border-line px-4 py-3">
-            <LovesBadge className="h-9 w-9 text-sm" />
+            <BrandBadge brand={station.brand} className="h-9 w-9" />
             <h3 className="min-w-0 flex-1 truncate font-bold">{title}</h3>
             <button type="button" onClick={() => setStation(null)} aria-label="Close"
                     className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-lg text-steel hover:bg-mist hover:text-ink">
@@ -225,6 +253,13 @@ function TrackInner() {
                   </span>
                 )}
                 <Row label="Name">{title}</Row>
+                {station.phone && (
+                  <Row label="Phone">
+                    <a href={`tel:${station.phone.replace(/[^0-9+]/g, "")}`} className="text-pine hover:underline">
+                      {station.phone}
+                    </a>
+                  </Row>
+                )}
                 <Row label="Coordinates">
                   <span className="tabular-nums">{station.lat.toFixed(5)}, {station.lng.toFixed(5)}</span>
                 </Row>
@@ -233,15 +268,16 @@ function TrackInner() {
                      className="btn-quiet !py-1.5 text-sm">Directions ↗</a>
                 </div>
                 <p className="border-t border-line pt-2 text-[11px] text-faint">
-                  Fuel prices &amp; IFTA aren&apos;t connected yet. Location from OpenStreetMap;
-                  not affiliated with Love&apos;s.
+                  Fuel prices &amp; IFTA aren&apos;t connected yet.{" "}
+                  {isTa ? "Location from TA's location list; not affiliated with TA."
+                        : "Location from OpenStreetMap; not affiliated with Love's."}
                 </p>
               </div>
             ) : (
               <div>
                 <div className="grid grid-cols-3 gap-2">
-                  {AMENITIES.map((a) => (
-                    <div key={a.label}
+                  {amenities.map((a) => (
+                    <div key={a.key}
                          className="flex flex-col items-center gap-1.5 rounded-lg border border-line bg-mist/40 px-1 py-3 text-center">
                       <svg viewBox="0 0 24 24" width="22" height="22" fill="none"
                            stroke="currentColor" strokeWidth="1.6" strokeLinecap="round"
@@ -253,7 +289,9 @@ function TrackInner() {
                   ))}
                 </div>
                 <p className="mt-3 text-[11px] text-faint">
-                  Typical Love&apos;s Travel Stop amenities — verify on site; extras vary by location.
+                  {isTa ? (amenities.length ? "From TA's location list — verify on site."
+                                            : "No amenities listed for this location.")
+                        : "Typical Love's Travel Stop amenities — verify on site; extras vary by location."}
                 </p>
               </div>
             )}
@@ -282,6 +320,15 @@ function TrackInner() {
           placeholder="Search station, city or state…"
           className="field min-w-0 flex-1 !py-1.5 text-sm"
         />
+        <div className="flex overflow-hidden rounded-lg border border-line text-sm">
+          {([["", "All"], ["loves", "Love's"], ["ta", "TA"]] as const).map(([k, label]) => (
+            <button key={k} type="button" onClick={() => setBrandFilter(k)} aria-pressed={brandFilter === k}
+                    className={`px-3 py-1.5 font-medium transition-colors ${
+                      brandFilter === k ? "bg-pine text-white" : "bg-panel text-steel hover:text-ink"}`}>
+              {label}
+            </button>
+          ))}
+        </div>
         <select value={stateFilter} onChange={(e) => setStateFilter(e.target.value)}
                 className="field !w-auto !py-1.5 text-sm">
           <option value="">All states</option>
@@ -292,8 +339,8 @@ function TrackInner() {
           <option value="nearest">Nearest</option>
           <option value="name">A–Z</option>
         </select>
-        {(query || stateFilter) && (
-          <button onClick={() => { setQuery(""); setStateFilter(""); }}
+        {(query || stateFilter || brandFilter) && (
+          <button onClick={() => { setQuery(""); setStateFilter(""); setBrandFilter(""); }}
                   className="text-sm font-medium text-cta hover:underline">
             Reset
           </button>
@@ -342,15 +389,15 @@ function TrackInner() {
               {selected && (
                 <div className="mt-4">
                   <p className="px-1 pb-1 text-xs font-semibold uppercase tracking-wide text-steel">
-                    Love&apos;s near #{selected.unit_number}
+                    {brandFilter ? BRANDS[brandFilter].label : "Truck stops"} near #{selected.unit_number}
                   </p>
-                  {loves.length === 0 ? (
-                    <p className="px-1 text-xs text-faint">Love&apos;s locations are loading…</p>
+                  {loves.length === 0 && ta.length === 0 ? (
+                    <p className="px-1 text-xs text-faint">Truck stop locations are loading…</p>
                   ) : shown.length === 0 ? (
                     <p className="px-1 text-xs text-faint">No stations match your filters.</p>
                   ) : (
                     <div className="space-y-1">
-                      {shown.map(({ s, d }) => <StationRow key={`${s.lat},${s.lng}`} s={s} d={d} />)}
+                      {shown.map(({ s, d }) => <StationRow key={`${s.brand}:${s.lat},${s.lng}`} s={s} d={d} />)}
                     </div>
                   )}
                 </div>
@@ -381,7 +428,7 @@ function TrackInner() {
                 </p>
               ) : (
                 <div className="space-y-1">
-                  {shown.map(({ s, d }) => <StationRow key={`${s.lat},${s.lng}`} s={s} d={d} />)}
+                  {shown.map(({ s, d }) => <StationRow key={`${s.brand}:${s.lat},${s.lng}`} s={s} d={d} />)}
                   {totalStations > LIST_CAP && (
                     <p className="px-1 py-2 text-center text-xs text-faint">
                       Showing the {sort === "nearest" && selected ? "nearest " : "first "}{LIST_CAP} of{" "}
@@ -396,20 +443,24 @@ function TrackInner() {
           {lovesSource && (
             <p className="px-4 pb-4 text-[11px] text-faint">
               Love&apos;s locations: {lovesSource}. Community-mapped, may be incomplete.
+              {ta.length > 0 && " TA / Petro locations: TA's location list."}
             </p>
           )}
         </div>
 
-        {/* RIGHT: map (always shows trucks + Love's). Hidden on mobile in List tab. */}
+        {/* RIGHT: map (always shows trucks + truck stops). Hidden on mobile in List tab. */}
         <div className={`relative min-h-0 flex-1 ${tab === "list" ? "hidden lg:block" : ""}`}>
-          <TrackMap trucks={trucks} loves={loves} selectedId={selectedId} onSelectTruck={setSelectedId}
-                    onSelectLoves={(s) => { setStation(s); setStationTab("info"); }} focusStation={station} />
+          <TrackMap trucks={trucks} stops={stops} selectedId={selectedId} onSelectTruck={setSelectedId}
+                    onSelectStop={(s) => { setStation(s); setStationTab("info"); }} focusStation={station} />
           <div className="pointer-events-none absolute bottom-3 left-3 z-[500] rounded-md border border-line bg-panel/95 px-3 py-2 text-xs text-steel shadow">
             <span className="mr-3 inline-flex items-center gap-1.5">
               <span className="inline-block h-2.5 w-2.5 rounded-full bg-charcoal" /> Truck
             </span>
+            <span className="mr-3 inline-flex items-center gap-1.5">
+              <BrandBadge brand="loves" className="h-4 w-4 !rounded-sm" /> Love&apos;s
+            </span>
             <span className="inline-flex items-center gap-1.5">
-              <span className="inline-block h-2.5 w-2.5 rounded-full bg-cta" /> Love&apos;s
+              <BrandBadge brand="ta" className="h-4 w-4 !rounded-sm" /> TA
             </span>
           </div>
         </div>

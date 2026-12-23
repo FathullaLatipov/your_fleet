@@ -307,6 +307,21 @@ h1, h2, h3, .display {
   color: #fff;
   font: 800 11px/1 var(--font-display);
 }
+.yf-stop {
+  width: 100%;
+  height: 100%;
+  border-radius: 6px;
+  background: #fff;
+  border: 1.5px solid #fff;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.4);
+  overflow: hidden;
+}
+.yf-stop img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
 .yf-loves-cluster {
   display: grid;
   place-items: center;

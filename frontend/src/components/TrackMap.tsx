@@ -16,7 +16,10 @@ export interface TruckPos {
   located_at: string | null;
   connected: boolean;
 }
-export interface LovesStop {
+export type StopBrand = "loves" | "ta";
+/* A truck stop on the tracking map (Love's from OpenStreetMap, TA/Petro from TA's list). */
+export interface TruckStop {
+  brand: StopBrand;
   name: string;
   lat: number;
   lng: number;
@@ -24,6 +27,9 @@ export interface LovesStop {
   state: string | null;
   street?: string | null;
   ref?: string | null;
+  zip?: string | null;
+  phone?: string | null;
+  amenities?: string[];     // per-location list, when the source has one
 }
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
@@ -48,32 +54,31 @@ function truckIcon(t: TruckPos, active: boolean) {
   });
 }
 
-function lovesIcon() {
-  return L.divIcon({
-    className: "",
-    html: `<div class="yf-loves">L</div>`,
-    iconSize: [20, 20], iconAnchor: [10, 10], popupAnchor: [0, -10],
-  });
-}
+const STOP_ICONS: Record<StopBrand, L.DivIcon> = {
+  loves: L.divIcon({ className: "", html: `<div class="yf-stop"><img src="/brands/loves.png" alt="" /></div>`,
+                     iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -13] }),
+  ta: L.divIcon({ className: "", html: `<div class="yf-stop"><img src="/brands/ta.png" alt="" /></div>`,
+                  iconSize: [26, 26], iconAnchor: [13, 13], popupAnchor: [0, -13] }),
+};
 
 function Layers({
-  trucks, loves, selectedId, onSelectTruck, onSelectLoves, focusStation,
+  trucks, stops, selectedId, onSelectTruck, onSelectStop, focusStation,
 }: {
   trucks: TruckPos[];
-  loves: LovesStop[];
+  stops: TruckStop[];
   selectedId: string | null;
   onSelectTruck: (id: string) => void;
-  onSelectLoves?: (s: LovesStop) => void;
-  focusStation?: LovesStop | null;
+  onSelectStop?: (s: TruckStop) => void;
+  focusStation?: TruckStop | null;
 }) {
   const map = useMap();
   const truckLayer = useRef<L.LayerGroup | null>(null);
-  const lovesLayer = useRef<L.MarkerClusterGroup | null>(null);
-  const onSelectLovesRef = useRef(onSelectLoves);
-  onSelectLovesRef.current = onSelectLoves;
+  const stopLayer = useRef<L.MarkerClusterGroup | null>(null);
+  const onSelectStopRef = useRef(onSelectStop);
+  onSelectStopRef.current = onSelectStop;
 
-  // Love's cluster: drawn once, independent of selection. Clicking a stop
-  // opens our own detail panel (via onSelectLoves) — never Google Maps.
+  // Truck-stop cluster (Love's + TA): drawn once, independent of selection. Clicking a stop
+  // opens our own detail panel (via onSelectStop) — never Google Maps.
   useEffect(() => {
     const group = L.markerClusterGroup({
       maxClusterRadius: 50, showCoverageOnHover: false, chunkedLoading: true,
@@ -81,16 +86,16 @@ function Layers({
         L.divIcon({ className: "",
           html: `<div class="yf-loves-cluster">${c.getChildCount()}</div>`, iconSize: [34, 34] }),
     });
-    for (const s of loves) {
+    for (const s of stops) {
       const where = [s.city, s.state].filter(Boolean).join(", ");
-      const m = L.marker([s.lat, s.lng], { icon: lovesIcon(), title: `${s.name}${where ? ` — ${where}` : ""}` });
-      m.on("click", () => onSelectLovesRef.current?.(s));
+      const m = L.marker([s.lat, s.lng], { icon: STOP_ICONS[s.brand], title: `${s.name}${where ? ` — ${where}` : ""}` });
+      m.on("click", () => onSelectStopRef.current?.(s));
       m.addTo(group);
     }
     map.addLayer(group);
-    lovesLayer.current = group;
+    stopLayer.current = group;
     return () => { map.removeLayer(group); };
-  }, [map, loves]);
+  }, [map, stops]);
 
   // Center on a station when one is opened from the list/panel.
   useEffect(() => {
@@ -131,14 +136,14 @@ function Layers({
 }
 
 export default function TrackMap({
-  trucks, loves, selectedId, onSelectTruck, onSelectLoves, focusStation,
+  trucks, stops, selectedId, onSelectTruck, onSelectStop, focusStation,
 }: {
   trucks: TruckPos[];
-  loves: LovesStop[];
+  stops: TruckStop[];
   selectedId: string | null;
   onSelectTruck: (id: string) => void;
-  onSelectLoves?: (s: LovesStop) => void;
-  focusStation?: LovesStop | null;
+  onSelectStop?: (s: TruckStop) => void;
+  focusStation?: TruckStop | null;
 }) {
   const center: [number, number] = trucks[0] ? [trucks[0].lat, trucks[0].lng] : [39.5, -96.5];
   return (
@@ -147,8 +152,8 @@ export default function TrackMap({
         attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
         url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
       />
-      <Layers trucks={trucks} loves={loves} selectedId={selectedId} onSelectTruck={onSelectTruck}
-              onSelectLoves={onSelectLoves} focusStation={focusStation} />
+      <Layers trucks={trucks} stops={stops} selectedId={selectedId} onSelectTruck={onSelectTruck}
+              onSelectStop={onSelectStop} focusStation={focusStation} />
     </MapContainer>
   );
 }
