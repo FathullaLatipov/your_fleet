@@ -51,7 +51,7 @@ class _FakeRC:
     """httpx.MockTransport handler that plays RingCentral."""
 
     def __init__(self, devices=None, sip_status=200, token_status=200, devices_status=200,
-                 company=None):
+                 company=None, company_extra=None, ext_status=None):
         self.devices = _DEVICES if devices is None else devices
         self.sip_status = sip_status
         self.token_status = token_status
@@ -59,6 +59,8 @@ class _FakeRC:
         # {extension_id: [device, ...]} for an admin's company; None = not an admin
         # (listing the company's users is refused with 403).
         self.company = company
+        self.company_extra = company_extra or {}  # e.g. paging/navigation of the user list
+        self.ext_status = ext_status or {}  # {extension_id: HTTP status of its device list}
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -80,9 +82,11 @@ class _FakeRC:
                 return httpx.Response(403, json={"errorCode": "CMN-408"})
             assert request.url.params.get("type") == "User"
             return httpx.Response(200, json={"records": [
-                {"id": ext_id, "type": "User"} for ext_id in self.company]})
+                {"id": ext_id, "type": "User"} for ext_id in self.company], **self.company_extra})
         if path.startswith("/restapi/v1.0/account/~/extension/") and path.endswith("/device"):
             ext_id = path.split("/")[-2]
+            if ext_id in self.ext_status:
+                return httpx.Response(self.ext_status[ext_id], json={"errorCode": "CMN-500"})
             if self.company is None or ext_id not in self.company:
                 return httpx.Response(404)
             return httpx.Response(200, json={"records": self.company[ext_id]})
@@ -217,6 +221,45 @@ def test_admin_with_several_company_phones_must_pick_by_signing_in(monkeypatch):
         rc.fetch_sip_line(s, "CODE", http=_client(fake))
     assert "several Existing Phone" in str(e.value)
     assert fake.requests[-1].url.path == "/restapi/oauth/revoke"
+
+
+_ONE_PHONE_COMPANY = {
+    "100": [{"id": "111", "type": "SoftPhone"}],
+    "44": [{"id": "222", "type": "OtherPhone"}],
+}
+
+
+def test_admin_search_fails_closed_when_user_list_has_more_pages(monkeypatch):
+    """A partial user list could hide a second Existing Phone: don't pick one."""
+    s = _configure(monkeypatch)
+    fake = _FakeRC(devices={"records": []}, company=_ONE_PHONE_COMPANY,
+                   company_extra={"navigation": {"nextPage": {"uri": "https://x/page2"}},
+                                  "paging": {"page": 1, "totalPages": 2}})
+    with pytest.raises(rc.RingCentralError) as e:
+        rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert "too many users" in str(e.value)
+    assert not any(r.url.path.endswith("/sip-info") for r in fake.requests)
+
+
+def test_admin_search_fails_closed_over_the_user_cap(monkeypatch):
+    s = _configure(monkeypatch)
+    monkeypatch.setattr(rc, "MAX_COMPANY_USERS", 1)
+    fake = _FakeRC(devices={"records": []}, company=_ONE_PHONE_COMPANY)
+    with pytest.raises(rc.RingCentralError) as e:
+        rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert "too many users" in str(e.value)
+    assert not any(r.url.path.endswith("/sip-info") for r in fake.requests)
+
+
+@pytest.mark.parametrize("status_code", [404, 429, 500])
+def test_admin_search_fails_closed_when_a_user_device_list_fails(monkeypatch, status_code):
+    s = _configure(monkeypatch)
+    fake = _FakeRC(devices={"records": []}, company=_ONE_PHONE_COMPANY,
+                   ext_status={"100": status_code})
+    with pytest.raises(rc.RingCentralError) as e:
+        rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert "reach RingCentral" in str(e.value)
+    assert not any(r.url.path.endswith("/sip-info") for r in fake.requests)
 
 
 def test_admin_company_without_existing_phone_explains(monkeypatch):

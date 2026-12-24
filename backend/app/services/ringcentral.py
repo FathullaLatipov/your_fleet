@@ -49,6 +49,9 @@ MSG_BAD_SIP = "RingCentral returned incomplete SIP settings for your Existing Ph
 MSG_MANY_DEVICES = (
     "Your RingCentral company has several Existing Phone devices. Sign in to RingCentral as "
     "the user whose Existing Phone should make the calls.")
+MSG_COMPANY_TOO_BIG = (
+    "Your RingCentral company has too many users to search. Sign in to RingCentral as "
+    "the user whose Existing Phone should make the calls.")
 # An admin without their own Existing Phone: how many company users we look through.
 MAX_COMPANY_USERS = 200
 
@@ -197,28 +200,44 @@ def _revoke(http: httpx.Client, settings, token: str) -> None:
         pass  # best effort: the token expires on its own
 
 
+def _has_more_pages(data: dict) -> bool:
+    nav = data.get("navigation") if isinstance(data.get("navigation"), dict) else {}
+    paging = data.get("paging") if isinstance(data.get("paging"), dict) else {}
+    try:
+        total_pages = int(paging.get("totalPages") or 1)
+    except (TypeError, ValueError):
+        total_pages = 1
+    return bool(nav.get("nextPage")) or total_pages > 1
+
+
 def _company_other_phones(http: httpx.Client, settings, token: str) -> list[dict]:
     """Existing Phones of every user in the signed-in user's company (read only).
 
     Only an admin may list other users' devices; for anyone else RingCentral answers
-    401/403 and we return [] so the caller shows the usual "no Existing Phone" message."""
+    401/403 and we return [] so the caller shows the usual "no Existing Phone" message.
+    The caller connects a device only when it is the company's ONLY one, so the search
+    must be complete: a partial user or device list fails closed instead of guessing."""
     r = _get(http, settings, token, "/restapi/v1.0/account/~/extension?type=User&perPage=1000")
     if r.status_code in (401, 403):
         return []
     if r.status_code != 200:
         raise RingCentralError(MSG_UNREACHABLE)
+    data = _json(r)
+    users = [e for e in (data.get("records") or []) if isinstance(e, dict) and e.get("id")]
+    if _has_more_pages(data) or len(users) > MAX_COMPANY_USERS:
+        raise RingCentralError(MSG_COMPANY_TOO_BIG)
     found: dict[str, dict] = {}
-    users = [e for e in (_json(r).get("records") or []) if isinstance(e, dict) and e.get("id")]
-    for ext in users[:MAX_COMPANY_USERS]:
+    for ext in users:
         r = _get(http, settings, token,
                  f"/restapi/v1.0/account/~/extension/{ext['id']}/device?perPage=100")
         if r.status_code in (401, 403):
             return []
-        if r.status_code == 429:  # rate limited: a retry in a minute will get through
+        if r.status_code != 200:  # incl. 429: we can't see every device, so don't pick one
             raise RingCentralError(MSG_UNREACHABLE)
-        if r.status_code != 200:
-            continue
-        for d in _json(r).get("records") or []:
+        devices = _json(r)
+        if _has_more_pages(devices):
+            raise RingCentralError(MSG_COMPANY_TOO_BIG)
+        for d in devices.get("records") or []:
             if isinstance(d, dict) and d.get("type") == "OtherPhone" and d.get("id"):
                 found.setdefault(str(d["id"]), d)
     return list(found.values())
