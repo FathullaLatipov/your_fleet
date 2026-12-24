@@ -80,9 +80,15 @@ class TurnClock:
 
 
 def default_stt_factory(settings, language, on_final, on_partial, on_error, phrases, silence_ms):
-    """STT_BY_LANGUAGE, else LAB_STT_PROVIDER: azure (streaming) or voicelab (cut into
-    utterances here). Azure without a key falls back to VoiceLab."""
+    """STT_BY_LANGUAGE, else LAB_STT_PROVIDER: azure or elevenlabs (streaming), or
+    voicelab (cut into utterances here). Azure without a key falls back to VoiceLab."""
     provider = settings.stt_by_language.get(language, settings.lab_stt_provider)
+    if provider == "elevenlabs":
+        from voice_service.speech.elevenlabs_stream import ElevenLabsStreamingSTT
+
+        return ElevenLabsStreamingSTT(
+            settings, language, on_final, on_partial, on_error, phrases, silence_ms
+        )
     if provider == "azure" and not settings.azure_speech_enabled and settings.voicelab_enabled:
         provider = "voicelab"
     if provider == "voicelab":

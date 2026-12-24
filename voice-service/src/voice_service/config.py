@@ -106,11 +106,15 @@ class Settings(BaseSettings):
     lab_silence_ms: int = 600
     # Live lab voice: "gemini" (Gemini TTS, streamed) or "azure" (Azure neural TTS).
     lab_tts_provider: Literal["gemini", "azure", "elevenlabs", "voicelab"] = "gemini"
-    # Live lab caller transcription. Only Azure streams today; VoiceLab can join here.
-    lab_stt_provider: Literal["azure", "voicelab"] = "azure"
+    # Live lab / phone caller transcription: azure (streaming), elevenlabs (Scribe
+    # realtime, streaming, on ELEVENLABS_API_KEY) or voicelab (cut into utterances).
+    lab_stt_provider: Literal["azure", "voicelab", "elevenlabs"] = "azure"
     # Per-language override of lab_stt_provider (env as JSON). VoiceLab is tuned for
     # Uzbek and garbles English on phone audio ("thirty trucks" -> "Sharky trucks").
-    stt_by_language: dict[str, Literal["azure", "voicelab"]] = {"en": "azure"}
+    # English is ElevenLabs since 2026-12-25 (no Azure account any more).
+    stt_by_language: dict[str, Literal["azure", "voicelab", "elevenlabs"]] = {
+        "en": "elevenlabs"
+    }
     # Gemini TTS for the lab: model, prebuilt voice, optional delivery style.
     gemini_tts_model: str = "gemini-3.8-flash-tts"
     gemini_tts_voice: str = "Kore"
@@ -121,6 +125,10 @@ class Settings(BaseSettings):
     # (voice_not_found) is retried with this one, so voices from both accounts work.
     elevenlabs_api_key_2: str | None = None
     elevenlabs_model: str = "eleven_v4_turbo"
+    # ElevenLabs Scribe realtime STT (STT_BY_LANGUAGE / LAB_STT_PROVIDER = elevenlabs).
+    # Same ELEVENLABS_API_KEY; it needs the Speech to Text permission.
+    elevenlabs_stt_model: str = "scribe_v2_realtime"
+    elevenlabs_stt_url: str = "wss://api.elevenlabs.io/v1/speech-to-text/realtime"
     elevenlabs_voice_id: str = ""  # empty: the first of elevenlabs_voices
     # Voices the lab page offers (name -> voice id); shared-library voices work by id.
     elevenlabs_voices: dict[str, str] = {
