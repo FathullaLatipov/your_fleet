@@ -61,3 +61,40 @@ def test_busy_and_failed_outcomes_pass_through():
     for o in ("busy", "failed"):
         r = _build([{"name": "set_outcome", "input": {"outcome": o}}])
         assert r["outcome"] == o and "status" not in r
+
+
+# record_quote is not a strict tool, so its values arrive as Claude wrote them.
+
+
+def _quoted(breakdown):
+    return _build([
+        {"name": "record_quote", "input": {"breakdown": breakdown}},
+        {"name": "set_outcome", "input": {"outcome": "quoted"}},
+    ])
+
+
+def test_loose_numbers_become_whole_non_negative_integers():
+    r = _quoted({"total_cents": "40000", "eta_minutes": 90.0})
+    assert r["total_cents"] == 40000 and r["eta_minutes"] == 90
+    r = _quoted({"total_cents": 35000.4, "eta_minutes": "soon"})
+    assert r["total_cents"] == 35000 and "eta_minutes" not in r
+
+
+def test_unusable_numbers_are_dropped_not_sent():
+    r = _quoted({"total_cents": -5, "eta_minutes": True})
+    assert r["outcome"] == "quoted"
+    assert "total_cents" not in r and "eta_minutes" not in r
+
+
+def test_a_breakdown_that_is_not_an_object_is_no_quote():
+    r = _quoted("about four hundred")
+    assert r["outcome"] == "no_quote" and "breakdown" not in r
+
+
+def test_long_texts_are_cut_to_what_the_backend_accepts():
+    r = _build([
+        {"name": "record_quote", "input": {"breakdown": {
+            "total_cents": 100, "earliest_service": "x" * 500}}},
+        {"name": "set_outcome", "input": {"outcome": "quoted", "note": "n" * 5000}},
+    ])
+    assert len(r["eta_text"]) == 128 and len(r["note"]) == 2000

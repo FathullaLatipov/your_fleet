@@ -72,8 +72,13 @@ def test_set_outcome_enum():
         jsonschema.validate({"outcome": "maybe"}, schema)
 
 
-def test_tools_are_strict():
-    assert all(t["strict"] is True for t in SHOP_TOOLS)
+def test_control_tools_are_strict_and_the_quote_tool_is_not():
+    # The itemized quote schema (nested parts, a dozen optional money fields) fails
+    # to compile as a strict grammar on the live API ("Schema is too complex",
+    # 2026-12-25), so record_quote relies on Claude's own adherence and the result
+    # builder coerces its values; set_outcome and end_call stay strict.
+    strict = {t["name"]: t["strict"] for t in SHOP_TOOLS}
+    assert strict == {"record_quote": False, "set_outcome": True, "end_call": True}
 
 
 def test_opening_line_discloses_ai_and_recording():

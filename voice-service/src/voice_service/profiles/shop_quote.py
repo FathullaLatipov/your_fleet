@@ -52,7 +52,10 @@ SHOP_TOOLS: list[dict[str, Any]] = [
             "Record the shop's itemized quote. Call it as soon as you learn anything; "
             "each call replaces the previous one, so always send the full latest state."
         ),
-        "strict": True,
+        # Not strict: this nested schema with a dozen optional fields is rejected as a
+        # strict grammar by the live API ("Schema is too complex", 2026-12-25). The
+        # result builder coerces its values instead (result.py).
+        "strict": False,
         "input_schema": {
             "type": "object",
             "properties": {"breakdown": BREAKDOWN_SCHEMA},
