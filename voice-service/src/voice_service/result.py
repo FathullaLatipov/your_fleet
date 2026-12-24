@@ -1,27 +1,39 @@
 """Map a finished call into the backend's shop-call result body (pure, no I/O)."""
 from __future__ import annotations
 
+import re
+
 _OUTCOMES = {"quoted", "no_quote", "declined", "callback_requested", "wrong_number", "no_answer",
              "busy", "failed"}
 
 
-# The backend's limits (ShopCallResultIn): longer texts would get the whole result refused.
+# The backend's limits (ShopCallResultIn, the Integer columns, the 100_000_000-cent cap
+# used for prices elsewhere): past them the whole result would be refused.
 ETA_TEXT_MAX = 128
 NOTE_MAX = 2000
+TOTAL_CENTS_MAX = 100_000_000
+ETA_MINUTES_MAX = 60 * 24 * 60
+_DIGITS = re.compile(r"\d{1,3}(,\d{3})+|\d+")
 
 
-def _whole(value) -> int | None:
-    """A non-negative whole number from what Claude wrote (record_quote is not a strict
-    tool): 40000, 40000.0, "40000" -> 40000. Anything else -> None, never sent."""
+def _whole(value, cap: int) -> int | None:
+    """A whole number from 0 to `cap` from what Claude wrote (record_quote is not a
+    strict tool): 40000, 40000.0, "40000", "40,000" -> 40000. Anything ambiguous (a
+    fraction, "400.50", "40,00") or out of range -> None: a misheard amount is left
+    out, never rounded or sent."""
     if isinstance(value, bool):
         return None
     if isinstance(value, str):
-        try:
-            value = float(value.strip().replace(",", ""))
-        except ValueError:
+        text = value.strip()
+        if not _DIGITS.fullmatch(text):
             return None
-    if isinstance(value, int | float) and value == value and value >= 0 and value < 1e12:
-        return int(value)
+        value = int(text.replace(",", ""))
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        value = int(value)
+    if isinstance(value, int) and 0 <= value <= cap:
+        return value
     return None
 
 
@@ -60,8 +72,8 @@ def build_result(actions: list[dict], transcript: list[dict], report: dict,
     out = {"outcome": outcome, **result}
     if outcome == "quoted":
         out["breakdown"] = breakdown
-        for key in ("total_cents", "eta_minutes"):
-            number = _whole(breakdown.get(key))
+        for key, cap in (("total_cents", TOTAL_CENTS_MAX), ("eta_minutes", ETA_MINUTES_MAX)):
+            number = _whole(breakdown.get(key), cap)
             if number is not None:
                 out[key] = number
         if isinstance(breakdown.get("earliest_service"), str) and breakdown["earliest_service"]:

@@ -76,8 +76,18 @@ def _quoted(breakdown):
 def test_loose_numbers_become_whole_non_negative_integers():
     r = _quoted({"total_cents": "40000", "eta_minutes": 90.0})
     assert r["total_cents"] == 40000 and r["eta_minutes"] == 90
-    r = _quoted({"total_cents": 35000.4, "eta_minutes": "soon"})
-    assert r["total_cents"] == 35000 and "eta_minutes" not in r
+    r = _quoted({"total_cents": "1,250,000", "eta_minutes": "soon"})
+    assert r["total_cents"] == 1250000 and "eta_minutes" not in r
+
+
+def test_ambiguous_or_out_of_range_numbers_fail_closed():
+    # A fraction of a cent, a dollars-and-cents string or a badly grouped one is a
+    # misheard amount, not something to round; past the backend's caps (and the
+    # Integer columns) the whole result would be refused.
+    for bad in (35000.4, "400.50", "40,00", "1e5", 100_000_001, float("inf")):
+        assert "total_cents" not in _quoted({"total_cents": bad}), bad
+    assert _quoted({"total_cents": 100_000_000})["total_cents"] == 100_000_000
+    assert "eta_minutes" not in _quoted({"total_cents": 1, "eta_minutes": 86_401})
 
 
 def test_unusable_numbers_are_dropped_not_sent():
