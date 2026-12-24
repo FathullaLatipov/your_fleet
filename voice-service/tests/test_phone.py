@@ -190,6 +190,41 @@ async def test_a_caller_who_pauses_mid_sentence_is_answered_once(phone):
     assert brain.heard == ["Ha, savolim shundan iboratki, narxi qancha?"]
 
 
+class FillerStream(PausingStream):
+    """A shop hand who says "So, yeah." and only then gets to the answer."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        if before < 16000 <= self.pushed:
+            self.on_final(Final("So, yeah.", 0.1, 0.4))
+        if before < 32000 <= self.pushed:
+            self.on_final(Final("It will take around two days.", 0.6, 0.9))
+
+
+async def test_a_filler_on_its_own_waits_for_the_answer(phone):
+    phone.phone_filler_ms = 0
+    brain = HeardBrain()
+    async with DirectCall(phone, brain=brain, stt=FillerStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(0.5))  # "So, yeah." then a pause
+        await call.audio(silence_ulaw(0.5))  # the answer
+        assert (await call.until("mark"))[-1]["mark"]["name"] == "turn-1"
+        await call.stop()
+    assert brain.heard == ["So, yeah. It will take around two days."]
+
+
+async def test_the_phone_stt_waits_longer_for_the_end_of_a_turn(phone):
+    # 0.6 s cut a hesitant shop hand into pieces the agent answered one by one.
+    async with DirectCall(phone, brain=HeardBrain()) as call:
+        await call.start()
+        await call.until("mark")
+        await call.stop()
+    assert phone.phone_silence_ms == 1200
+    assert FakeStream.instances[-1].silence_ms == phone.phone_silence_ms
+
+
 async def test_wanting_a_manager_does_not_hang_up(phone):
     from voice_service.brain import Action
 

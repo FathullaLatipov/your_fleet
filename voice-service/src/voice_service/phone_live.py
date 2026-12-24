@@ -42,6 +42,7 @@ from voice_service.speech.azure_stream import Final
 from voice_service.speech.guard import (
     backchannel,
     ends_sentence,
+    only_fillers,
     stray,
     unclear,
     unfinished,
@@ -231,7 +232,7 @@ class PhoneCall:
             self._on_partial,
             lambda m: loop.create_task(self._stt_failed(m)),
             None,
-            self.settings.lab_silence_ms,
+            self.settings.phone_silence_ms,
         )
 
     async def _stt_failed(self, message: str) -> None:
@@ -449,7 +450,8 @@ class PhoneCall:
         return sum(1 for t in self.transcript if t["who"] == "caller" and not t.get("ignored"))
 
     async def _rest_of(self, final: Final) -> Final:
-        """A caller who paused mid-sentence ("Ha, savolim shundan iboratki,") is not done.
+        """A caller who paused mid-sentence ("Ha, savolim shundan iboratki,") is not done,
+        nor one who has only said "So, yeah." so far.
 
         Later finals are joined to this one until the sentence ends, or the caller has
         been quiet for `phone_unfinished_hold_ms` (waiting longer, up to three times
@@ -459,7 +461,9 @@ class PhoneCall:
         hold = self.settings.phone_unfinished_hold_ms / 1000
         limit = time.monotonic() + 3 * hold
         self._stt_punctuates = self._stt_punctuates or ends_sentence(final.text)
-        while hold and unfinished(final.text, self._stt_punctuates):
+        while hold and (
+            unfinished(final.text, self._stt_punctuates) or only_fillers(final.text)
+        ):
             try:
                 more = await asyncio.wait_for(self._finals.get(), hold)
             except TimeoutError:

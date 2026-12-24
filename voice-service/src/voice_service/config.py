@@ -213,6 +213,11 @@ class Settings(BaseSettings):
     # long for the rest before answering, longer while they are still heard talking
     # (up to three times this). 0 answers every pause at once.
     phone_unfinished_hold_ms: int = 1200
+    # Quiet this long ends the caller's turn on a phone call (the STT's own pause
+    # detection). At 0.6 s, as the web lab uses, a hesitant shop hand was cut into
+    # pieces ("The office.", "So, yeah.") that the agent answered one by one, talking
+    # over them (test call 3, 2026-12-24). Costs this much more wait before each reply.
+    phone_silence_ms: int = 1200
     # VoiceLab STT (no partial transcripts): the caller talking this long over the agent
     # (two or three words) stops it. A lone "ha" or "xo'p" is shorter. 0 turns it off.
     # 600 without the level check below stopped the agent on noise and echo (9 times in

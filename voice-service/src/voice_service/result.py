@@ -44,6 +44,10 @@ def _last(actions: list[dict], name: str) -> dict | None:
     return None
 
 
+def _last_index(actions: list[dict], name: str) -> int:
+    return max((i for i, a in enumerate(actions) if a.get("name") == name), default=-1)
+
+
 def build_result(actions: list[dict], transcript: list[dict], report: dict,
                  *, answered: bool, voicemail: bool) -> dict:
     costs = {
@@ -78,6 +82,15 @@ def build_result(actions: list[dict], transcript: list[dict], report: dict,
                 out[key] = number
         if isinstance(breakdown.get("earliest_service"), str) and breakdown["earliest_service"]:
             out["eta_text"] = breakdown["earliest_service"][:ETA_TEXT_MAX]
-    if isinstance(set_outcome.get("note"), str) and set_outcome["note"]:
-        out["note"] = set_outcome["note"][:NOTE_MAX]
+    note = set_outcome.get("note")
+    # The shop kept talking after the outcome was set and the quote was updated (test
+    # call 3: warranty and start date came last): the outcome's note is older than the
+    # quote, so the quote's own notes describe it, not "warranty length not given".
+    later = breakdown.get("availability_notes")
+    if _last_index(actions, "record_quote") > _last_index(actions, "set_outcome") and (
+        isinstance(later, str) and later.strip()
+    ):
+        note = later
+    if isinstance(note, str) and note:
+        out["note"] = note[:NOTE_MAX]
     return out

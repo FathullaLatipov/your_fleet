@@ -29,9 +29,12 @@ def is_repeat_loop(text: str, times: int = 3) -> bool:
 # iboratki,", "Xo'p, misol uchun,"), not finished.
 _CONTINUES = re.compile(
     r"(?:[,;:\-–—]|\b(?:ki|va|lekin|ammo|biroq|chunki|uchun|bilan|agar|yoki|ya.ni|masalan"
-    r"|keyin|qarang|and|but|or|so|because|if|the|a|to|of|with|um|uh))$",
+    r"|keyin|qarang|and|but|or|so|because|if|the|a|to|of|with|um|uh|er|erm|like))$",
     re.IGNORECASE,
 )
+# ...or trails off: ElevenLabs Scribe writes "the, um..." for a caller who stopped
+# mid-thought (test call 3, 2026-12-24), a full stop that does not end the turn.
+_TRAILS_OFF = re.compile(r"(?:\.{2,}|…)$")
 _TERMINAL = re.compile(r"[.!?…]$")
 
 
@@ -49,7 +52,7 @@ def unfinished(text: str, stt_punctuates: bool) -> bool:
     text = text.strip()
     if not text:
         return False
-    if _CONTINUES.search(text):
+    if _CONTINUES.search(text) or _TRAILS_OFF.search(text):
         return True
     return stt_punctuates and not ends_sentence(text)
 
@@ -106,6 +109,20 @@ def voicemail(text: str) -> bool:
 
 def words(text: str) -> list[str]:
     return _WORDS.findall(text.lower().translate(_APOSTROPHES))
+
+
+# Sounds a caller makes while still finding the words ("So, yeah.", "Um, like..."):
+# answering them talked over a shop hand who had not got to the point yet.
+_FILLERS = {
+    "uh", "um", "er", "erm", "hmm", "mm", "like", "so", "well", "oh", "yeah",
+    "i", "mean", "you", "know",
+}  # fmt: skip
+
+
+def only_fillers(text: str) -> bool:
+    """ "So, yeah.", "Um, like...": nothing said yet. A lone "Yeah." is a yes, not this."""
+    said = words(text)
+    return bool(said) and all(w in _FILLERS for w in said) and not backchannel(text)
 
 
 def backchannel(text: str) -> bool:

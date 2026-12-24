@@ -20,6 +20,7 @@ class FakeStream:
     def __init__(self, settings, language, on_final, on_partial, on_error, phrases, silence_ms):
         self.on_final, self.on_partial, self.on_error = on_final, on_partial, on_error
         self.language = language
+        self.silence_ms = silence_ms
         self.pushed = 0
         self.stopped = False
         FakeStream.instances.append(self)

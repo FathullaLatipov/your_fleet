@@ -162,3 +162,9 @@ def test_angle_brackets_escaped_in_all_fields():
     for raw in ("A<b>", "s<i>", "d<u>", "a<u>", "q<u>"):
         assert raw not in prompt
     assert "&lt;u&gt;" in prompt
+
+
+def test_prompt_keeps_the_outcome_current_and_lets_the_shop_finish():
+    p = shop_system_prompt("Acme", "truck_trailer", "air leak", "")
+    assert "call set_outcome again" in p
+    assert "cut off" in p

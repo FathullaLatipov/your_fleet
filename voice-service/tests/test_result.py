@@ -108,3 +108,27 @@ def test_long_texts_are_cut_to_what_the_backend_accepts():
         {"name": "set_outcome", "input": {"outcome": "quoted", "note": "n" * 5000}},
     ])
     assert len(r["eta_text"]) == 128 and len(r["note"]) == 2000
+
+
+def test_a_quote_given_after_the_outcome_replaces_its_stale_note():
+    # Test call 3: the agent set the outcome, the shop kept talking (warranty, start
+    # date), the quote was updated but the note still said "length not given".
+    r = _build([
+        {"name": "record_quote", "input": {"breakdown": {"total_cents": 200000}}},
+        {"name": "set_outcome", "input": {"outcome": "quoted",
+                                          "note": "Warranty length not given."}},
+        {"name": "record_quote", "input": {"breakdown": {
+            "total_cents": 200000, "warranty": "6 months",
+            "availability_notes": "Can start today; about two days of work."}}},
+    ])
+    assert r["outcome"] == "quoted"
+    assert r["note"] == "Can start today; about two days of work."
+
+
+def test_the_outcome_note_stands_when_it_came_last():
+    r = _build([
+        {"name": "record_quote", "input": {"breakdown": {
+            "total_cents": 100, "availability_notes": "In stock."}}},
+        {"name": "set_outcome", "input": {"outcome": "quoted", "note": "All-in, 2 days."}},
+    ])
+    assert r["note"] == "All-in, 2 days."

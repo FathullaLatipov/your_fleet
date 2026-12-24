@@ -1,4 +1,11 @@
-from voice_service.speech.guard import backchannel, is_repeat_loop, stray, unclear, unfinished
+from voice_service.speech.guard import (
+    backchannel,
+    is_repeat_loop,
+    only_fillers,
+    stray,
+    unclear,
+    unfinished,
+)
 
 
 def test_listening_noises_are_not_turns():
@@ -47,3 +54,21 @@ def test_repeat_loop():
     assert is_repeat_loop(loop)
     assert unclear(loop, "uz")
     assert not is_repeat_loop("Yes. Yes, I have two trucks.")
+
+
+def test_trailing_off_is_unfinished():
+    # ElevenLabs Scribe ends a sentence the caller trails off on with "..." (test call 3,
+    # 2026-12-24): a full stop, but not the end of what they had to say.
+    assert unfinished("If you want, we can just send you the, um...", stt_punctuates=True)
+    assert unfinished("I mean, uh, the, like\u2026", stt_punctuates=True)
+    assert unfinished("We have, like", stt_punctuates=False)
+    assert unfinished("So it's, er", stt_punctuates=False)
+    assert not unfinished("It will take around two days.", stt_punctuates=True)
+
+
+def test_filler_alone_is_not_an_answer():
+    assert only_fillers("So, yeah.") and only_fillers("Um.") and only_fillers("Uh, like, so...")
+    assert only_fillers("I mean, you know.")
+    assert not only_fillers("Yeah.") and not only_fillers("Okay.")  # a yes is an answer
+    assert not only_fillers("The office.") and not only_fillers("Two days.")
+    assert not only_fillers("") and not only_fillers("...")
