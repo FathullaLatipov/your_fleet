@@ -2,7 +2,8 @@
 
 A carrier connects their OWN RingCentral from Profile → Integrations. We run the
 OAuth auth-code flow once, find the signed-in user's Existing Phone device
-(API type ``OtherPhone`` — the only kind the voice edge's SIP SDK can use), read
+(API type ``OtherPhone`` — the only kind the voice edge's SIP SDK can use; an
+admin without one gets the company's only Existing Phone, whichever user holds it), read
 its SIP credentials, store them encrypted on the carrier's ``Integration`` row
 (provider ``ringcentral``) and discard the OAuth token. Every real shop call for
 that carrier then carries those credentials to the voice-service, so the call
@@ -45,6 +46,11 @@ MSG_FORBIDDEN = (
     "RingCentral didn't allow reading your phone's SIP settings. Sign in as a RingCentral "
     "admin and try again.")
 MSG_BAD_SIP = "RingCentral returned incomplete SIP settings for your Existing Phone device."
+MSG_MANY_DEVICES = (
+    "Your RingCentral company has several Existing Phone devices. Sign in to RingCentral as "
+    "the user whose Existing Phone should make the calls.")
+# An admin without their own Existing Phone: how many company users we look through.
+MAX_COMPANY_USERS = 200
 
 
 class RingCentralError(Exception):
@@ -191,7 +197,36 @@ def _revoke(http: httpx.Client, settings, token: str) -> None:
         pass  # best effort: the token expires on its own
 
 
-def _read_line(http: httpx.Client, settings, token: str) -> SipLine:
+def _company_other_phones(http: httpx.Client, settings, token: str) -> list[dict]:
+    """Existing Phones of every user in the signed-in user's company (read only).
+
+    Only an admin may list other users' devices; for anyone else RingCentral answers
+    401/403 and we return [] so the caller shows the usual "no Existing Phone" message."""
+    r = _get(http, settings, token, "/restapi/v1.0/account/~/extension?type=User&perPage=1000")
+    if r.status_code in (401, 403):
+        return []
+    if r.status_code != 200:
+        raise RingCentralError(MSG_UNREACHABLE)
+    found: dict[str, dict] = {}
+    users = [e for e in (_json(r).get("records") or []) if isinstance(e, dict) and e.get("id")]
+    for ext in users[:MAX_COMPANY_USERS]:
+        r = _get(http, settings, token,
+                 f"/restapi/v1.0/account/~/extension/{ext['id']}/device?perPage=100")
+        if r.status_code in (401, 403):
+            return []
+        if r.status_code == 429:  # rate limited: a retry in a minute will get through
+            raise RingCentralError(MSG_UNREACHABLE)
+        if r.status_code != 200:
+            continue
+        for d in _json(r).get("records") or []:
+            if isinstance(d, dict) and d.get("type") == "OtherPhone" and d.get("id"):
+                found.setdefault(str(d["id"]), d)
+    return list(found.values())
+
+
+def _find_device(http: httpx.Client, settings, token: str) -> dict:
+    """The signed-in user's own Existing Phone; failing that (an admin whose company's
+    Existing Phone sits on another user), the company's only Existing Phone."""
     r = _get(http, settings, token, "/restapi/v1.0/account/~/extension/~/device?perPage=100")
     if r.status_code in (401, 403):
         raise RingCentralError(MSG_FORBIDDEN)
@@ -199,8 +234,18 @@ def _read_line(http: httpx.Client, settings, token: str) -> SipLine:
         raise RingCentralError(MSG_UNREACHABLE)
     data = _json(r)
     device = pick_device(data.get("records") or data.get("devices"))
-    if device is None:
+    if device is not None:
+        return device
+    company = _company_other_phones(http, settings, token)
+    if not company:
         raise RingCentralError(MSG_NO_DEVICE)
+    if len(company) > 1:
+        raise RingCentralError(MSG_MANY_DEVICES)
+    return company[0]
+
+
+def _read_line(http: httpx.Client, settings, token: str) -> SipLine:
+    device = _find_device(http, settings, token)
 
     r = _get(http, settings, token, f"/restapi/v1.0/account/~/device/{device['id']}/sip-info")
     if r.status_code in (401, 403):

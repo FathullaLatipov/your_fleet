@@ -50,11 +50,15 @@ def _configure(monkeypatch, **over):
 class _FakeRC:
     """httpx.MockTransport handler that plays RingCentral."""
 
-    def __init__(self, devices=None, sip_status=200, token_status=200, devices_status=200):
+    def __init__(self, devices=None, sip_status=200, token_status=200, devices_status=200,
+                 company=None):
         self.devices = _DEVICES if devices is None else devices
         self.sip_status = sip_status
         self.token_status = token_status
         self.devices_status = devices_status
+        # {extension_id: [device, ...]} for an admin's company; None = not an admin
+        # (listing the company's users is refused with 403).
+        self.company = company
         self.requests: list[httpx.Request] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -71,6 +75,17 @@ class _FakeRC:
             if self.devices_status != 200:
                 return httpx.Response(self.devices_status, json={"errorCode": "CMN-401"})
             return httpx.Response(200, json=self.devices)
+        if path == "/restapi/v1.0/account/~/extension":
+            if self.company is None:
+                return httpx.Response(403, json={"errorCode": "CMN-408"})
+            assert request.url.params.get("type") == "User"
+            return httpx.Response(200, json={"records": [
+                {"id": ext_id, "type": "User"} for ext_id in self.company]})
+        if path.startswith("/restapi/v1.0/account/~/extension/") and path.endswith("/device"):
+            ext_id = path.split("/")[-2]
+            if self.company is None or ext_id not in self.company:
+                return httpx.Response(404)
+            return httpx.Response(200, json={"records": self.company[ext_id]})
         if path == "/restapi/v1.0/account/~/device/222/sip-info":
             if self.sip_status != 200:
                 return httpx.Response(self.sip_status, json={"errorCode": "CMN-401"})
@@ -168,11 +183,52 @@ def test_fetch_sip_line_exchanges_code_and_reads_other_phone(monkeypatch):
                     "redirect_uri": "https://app.example.test/integrations/ringcentral/callback"}
     api_calls = [r for r in fake.requests if r.url.path.startswith("/restapi/v1.0")]
     assert all(r.headers["authorization"] == "Bearer AT-1" for r in api_calls)
+    # the user's own Existing Phone wins: the company is never looked through
+    assert "/restapi/v1.0/account/~/extension" not in [r.url.path for r in fake.requests]
     # the access token is thrown away (revoked) once the SIP creds are read
     assert fake.requests[-1].url.path == "/restapi/oauth/revoke"
 
 
+def test_admin_without_own_phone_gets_the_company_existing_phone(monkeypatch):
+    """Midwest Runner case: the admin signs in, the Existing Phone is on another user."""
+    s = _configure(monkeypatch)
+    fake = _FakeRC(devices={"records": [{"id": "111", "type": "SoftPhone"}]}, company={
+        "100": [{"id": "111", "type": "SoftPhone"}],
+        "44": [{"id": "222", "type": "OtherPhone", "name": "Accounting Department Existing Phone",
+                "phoneLines": [{"phoneInfo": {"phoneNumber": "+16085149596"}}]}],
+    })
+    line = rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert line.device_id == "222"
+    assert line.device_name == "Accounting Department Existing Phone"
+    assert line.phone_number == "+16085149596"
+    assert line.username == "13475550226" and line.authorization_id == "802512345678"
+    # read only: every RingCentral API call is a GET
+    assert all(r.method == "GET" for r in fake.requests if r.url.path.startswith("/restapi/v1.0"))
+    assert fake.requests[-1].url.path == "/restapi/oauth/revoke"
+
+
+def test_admin_with_several_company_phones_must_pick_by_signing_in(monkeypatch):
+    s = _configure(monkeypatch)
+    fake = _FakeRC(devices={"records": []}, company={
+        "44": [{"id": "222", "type": "OtherPhone"}],
+        "45": [{"id": "333", "type": "OtherPhone"}],
+    })
+    with pytest.raises(rc.RingCentralError) as e:
+        rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert "several Existing Phone" in str(e.value)
+    assert fake.requests[-1].url.path == "/restapi/oauth/revoke"
+
+
+def test_admin_company_without_existing_phone_explains(monkeypatch):
+    s = _configure(monkeypatch)
+    fake = _FakeRC(devices={"records": []}, company={"100": [{"id": "111", "type": "SoftPhone"}]})
+    with pytest.raises(rc.RingCentralError) as e:
+        rc.fetch_sip_line(s, "CODE", http=_client(fake))
+    assert "Existing Phone" in str(e.value) and "several" not in str(e.value)
+
+
 def test_fetch_sip_line_without_existing_phone_explains(monkeypatch):
+    """A non-admin without their own Existing Phone (company listing refused)."""
     s = _configure(monkeypatch)
     fake = _FakeRC(devices={"records": [{"id": "111", "type": "SoftPhone"}]})
     with pytest.raises(rc.RingCentralError) as e:
