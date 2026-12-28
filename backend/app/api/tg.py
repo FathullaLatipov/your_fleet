@@ -203,12 +203,15 @@ def _fill_photo_ai(pti: PreTripInspection) -> bool:
     """Ask Gemini about each photographed item and attach its read to
     `items[].ai`. True if at least one usable answer came back."""
     media_root = Path(get_settings().media_dir)
+    # Prompt labels come from our checklist only: the stored label is client
+    # text and could steer the model that now gates the verdict.
+    labels = {p["key"]: p["label"] for p in tg.PTI_ITEMS}
     answered = False
     for it in pti.items or []:
         if it.get("status") == "defect":  # driver already flagged it
             continue
-        label = it.get("label") or it.get("key") or "truck part"
-        verdict = None
+        label = labels.get(it.get("key"), "truck part")
+        reads = []
         for rel in (it.get("photos") or [])[:AI_PHOTOS_PER_ITEM]:
             fpath = media_root / rel.replace("/media/", "", 1)
             try:
@@ -216,18 +219,22 @@ def _fill_photo_ai(pti: PreTripInspection) -> bool:
             except OSError:
                 continue
             mime = _MIME.get(fpath.suffix.lower().lstrip("."), "image/jpeg")
-            res = gemini.analyze_photo(content, label, mime)
-            if res is None:
+            try:
+                res = gemini.analyze_photo(content, label, mime)
+            except Exception as e:  # one bad call must not discard the other reads
+                log.error("PTI photo review failed for %s: %s", pti.id, type(e).__name__)
                 continue
-            if verdict is None:
-                verdict = res
-            if res.get("defect"):
-                verdict = res  # a flagged photo wins over a clean one
-                break
+            if res is not None:
+                reads.append(res)
         # Keep the verdict even when it's clean, so the manager can see the
         # photo was actually reviewed (a defect is still only a suggestion).
-        if verdict is not None:
-            it["ai"] = verdict
+        if reads:
+            # Any photo can show a defect (the worst one describes it), and any
+            # photo can confirm the part.
+            defects = [r for r in reads if r.get("defect")]
+            worst = next((r for r in defects if r.get("severity") == "major"),
+                         (defects or reads)[0])
+            it["ai"] = {**worst, "matches": any(r.get("matches") for r in reads)}
             answered = True
     if answered:
         flag_modified(pti, "items")
@@ -340,8 +347,8 @@ def finalize_pti(pti_id) -> None:
                 fill = _fill_video_ai if pti.mode == "video" else _fill_photo_ai
                 try:
                     ai_ran = fill(pti)
-                except Exception:  # never leave the driver without a verdict
-                    log.exception("PTI AI review failed for %s", pti.id)
+                except Exception as e:  # never leave the driver without a verdict
+                    log.error("PTI AI review failed for %s: %s", pti.id, type(e).__name__)
             v = _verdict(pti, ai_ran)
             pti.result, pti.defect_count = v.result, v.defect_count
             db.commit()
@@ -355,8 +362,8 @@ def finalize_pti(pti_id) -> None:
             summary, url = _result_link(pti.id, pti.unit_number, pti.driver_name,
                                         pti.inspection_type)
             tg.post_result(tg.make_client(), pti.chat_id, f"{verdict_body(v)}\n{summary}", url)
-        except Exception:
-            log.exception("PTI verdict post failed for %s", pti.id)
+        except Exception as e:
+            log.error("PTI verdict post failed for %s: %s", pti.id, type(e).__name__)
 
 
 def _float(v) -> float | None:
