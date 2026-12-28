@@ -106,8 +106,8 @@ def test_api_error_is_logged_not_silent(monkeypatch, caplog):
 
 _PHOTO = b"\xff\xd8\xffdata"
 _ITEMS = [{"key": "front", "label": "Front of truck"}]
-# 404 is a wrong model name. A 400 depends on its body, see _CONFIG_400.
-_UNREACHABLE = [201, 401, 403, 404, 429, 500, 503]
+# Every non-200 but 413/415: a dead API key is a 400, a wrong model name a 404.
+_UNREACHABLE = [201, 400, 401, 403, 404, 429, 500, 503]
 
 
 class _BadJson(_Resp):
@@ -124,39 +124,6 @@ def _error(status_code, message="Unable to process input image.",
     return _Resp(status_code, {"error": error}, text=message)
 
 
-# A 400 that is about our key or project, not about the media.
-_CONFIG_400 = {
-    "key-invalid-reason": _error(400, "API key expired.", reason="API_KEY_INVALID"),
-    "unauthenticated": _error(400, "nope", status="UNAUTHENTICATED"),
-    "permission-denied": _error(400, "nope", status="PERMISSION_DENIED"),
-    "key-message": _error(400, "API Key Not Valid. Please pass a valid API key."),
-}
-# Everything else in the 4xx range is Gemini refusing what we sent.
-_MEDIA_4XX = {
-    "400-media": _error(400),
-    "400-other-reason": _error(400, reason="FIELD_INVALID"),
-    "400-no-body": _Resp(400, text="bad"),
-    "400-not-json": _BadJson(400, text="<html>"),
-    "400-odd-shape": _Resp(400, {"error": "bad"}),
-    "400-odd-details": _Resp(400, {"error": {"status": ["x"], "details": ["x"], "message": 7}}),
-    "413": _Resp(413, text="too large"),
-    "415": _Resp(415, text="unsupported"),
-}
-
-
-@pytest.mark.parametrize("resp", _CONFIG_400.values(), ids=_CONFIG_400)
-def test_analyze_photo_config_400_raises(monkeypatch, resp):
-    _with_key(monkeypatch, resp)
-    with pytest.raises(gemini.GeminiUnavailable):
-        gemini.analyze_photo(_PHOTO, "Brakes")
-
-
-@pytest.mark.parametrize("resp", _MEDIA_4XX.values(), ids=_MEDIA_4XX)
-def test_analyze_photo_media_4xx_returns_none(monkeypatch, resp):
-    _with_key(monkeypatch, resp)
-    assert gemini.analyze_photo(_PHOTO, "Brakes") is None
-
-
 def _answer(text):
     return _Resp(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
 
@@ -167,11 +134,38 @@ def _raiser(exc):
     return boom
 
 
+# Whatever a 400 says, it is not treated as a verdict on the media.
+_BAD_REQUEST = {
+    "400-key-invalid": _error(400, "API key expired.", reason="API_KEY_INVALID"),
+    "400-unauthenticated": _error(400, "nope", status="UNAUTHENTICATED"),
+    "400-key-message": _error(400, "API key not valid. Please pass a valid API key."),
+    "400-plain": _error(400),
+    "400-not-json": _BadJson(400, text="<html>"),
+}
+_REFUSED = {
+    "413": _Resp(413, text="too large"),
+    "415": _Resp(415, text="unsupported"),
+}
+
+
 @pytest.mark.parametrize("status", _UNREACHABLE)
 def test_analyze_photo_unreachable_status_raises(monkeypatch, status):
     _with_key(monkeypatch, _Resp(status, text="nope"))
     with pytest.raises(gemini.GeminiUnavailable):
         gemini.analyze_photo(_PHOTO, "Brakes")
+
+
+@pytest.mark.parametrize("resp", _BAD_REQUEST.values(), ids=_BAD_REQUEST)
+def test_analyze_photo_any_400_raises(monkeypatch, resp):
+    _with_key(monkeypatch, resp)
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_photo(_PHOTO, "Brakes")
+
+
+@pytest.mark.parametrize("resp", _REFUSED.values(), ids=_REFUSED)
+def test_analyze_photo_media_refused_returns_none(monkeypatch, resp):
+    _with_key(monkeypatch, resp)
+    assert gemini.analyze_photo(_PHOTO, "Brakes") is None
 
 
 @pytest.mark.parametrize("exc", [httpx.ConnectError, httpx.ReadTimeout])
@@ -259,14 +253,17 @@ def _video(monkeypatch, start=None, fin=None, poll=None, generate=None):
     {"generate": httpx.ConnectError("x")},
     {"generate": _Resp(503, text="down")},
     {"generate": _Resp(403, text="denied")},
-    {"start": _CONFIG_400["key-invalid-reason"]},
-    {"fin": _CONFIG_400["key-invalid-reason"]},
-    {"generate": _CONFIG_400["key-invalid-reason"]},
+    {"start": _BAD_REQUEST["400-key-invalid"]},
+    {"fin": _BAD_REQUEST["400-key-invalid"]},
+    {"generate": _BAD_REQUEST["400-key-invalid"]},
+    {"start": _BAD_REQUEST["400-plain"]},
+    {"fin": _BAD_REQUEST["400-plain"]},
+    {"generate": _BAD_REQUEST["400-plain"]},
     {"generate": _Resp(404, text="no model")},
 ], ids=["start-transport", "start-503", "finalize-transport", "finalize-429",
         "poll-transport", "poll-500", "generate-transport", "generate-503",
-        "generate-403", "start-400", "finalize-400", "generate-400",
-        "generate-404"])
+        "generate-403", "start-400-key", "finalize-400-key", "generate-400-key",
+        "start-400", "finalize-400", "generate-400", "generate-404"])
 def test_analyze_video_unreachable_raises(monkeypatch, fail):
     _video(monkeypatch, **fail)
     with pytest.raises(gemini.GeminiUnavailable):
@@ -284,16 +281,15 @@ def test_analyze_video_unreachable_raises(monkeypatch, fail):
     {"generate": _answer("{}")},
     {"generate": _answer('{"items": []}')},
     {"generate": _answer('{"items": [{"key": ["front"]}]}')},
-    {"start": _error(400)},
-    {"fin": _error(400)},
-    {"fin": _Resp(413, text="too large")},
-    {"generate": _error(400)},
-    {"generate": _Resp(415, text="unsupported")},
+    {"start": _REFUSED["413"]},
+    {"fin": _REFUSED["413"]},
+    {"generate": _REFUSED["413"]},
+    {"generate": _REFUSED["415"]},
 ], ids=["start-no-url", "finalize-not-json",
         "finalize-not-object", "failed", "poll-failed", "poll-timeout",
         "generate-not-json", "generate-no-items", "generate-empty-items",
-        "generate-unhashable-key", "start-400", "finalize-400", "finalize-413",
-        "generate-400", "generate-415"])
+        "generate-unhashable-key", "start-413", "finalize-413", "generate-413",
+        "generate-415"])
 def test_analyze_video_rejected_returns_none(monkeypatch, fail):
     _video(monkeypatch, **fail)
     assert gemini.analyze_video(b"mp4", _ITEMS) is None
@@ -310,8 +306,8 @@ def _poll_once(monkeypatch, resp):
     return polls
 
 
-@pytest.mark.parametrize("resp", [_CONFIG_400["key-invalid-reason"], _Resp(404, {}, text="gone")],
-                         ids=["config-400", "404"])
+@pytest.mark.parametrize("resp", [_error(400), _Resp(404, {}, text="gone")],
+                         ids=["400", "404"])
 def test_analyze_video_poll_error_raises_at_once(monkeypatch, resp):
     polls = _poll_once(monkeypatch, resp)
     with pytest.raises(gemini.GeminiUnavailable):
@@ -319,8 +315,8 @@ def test_analyze_video_poll_error_raises_at_once(monkeypatch, resp):
     assert len(polls) == 1
 
 
-def test_analyze_video_poll_media_400_returns_none_at_once(monkeypatch):
-    polls = _poll_once(monkeypatch, _error(400))
+def test_analyze_video_poll_413_returns_none_at_once(monkeypatch):
+    polls = _poll_once(monkeypatch, _REFUSED["413"])
     assert gemini.analyze_video(b"mp4", _ITEMS) is None
     assert len(polls) == 1
 

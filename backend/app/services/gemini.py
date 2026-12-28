@@ -39,28 +39,12 @@ class GeminiUnavailable(Exception):
     media or the answer is unusable."""
 
 
-def _is_config_error(r: httpx.Response) -> bool:
-    """Whether a 400 is about our key or project rather than what we sent."""
-    try:
-        error = r.json()["error"]
-        return (error.get("status") in ("UNAUTHENTICATED", "PERMISSION_DENIED")
-                or any(d.get("reason") == "API_KEY_INVALID"
-                       for d in error.get("details") or [] if isinstance(d, dict))
-                or "api key not valid" in str(error.get("message")).lower())
-    except Exception:  # unreadable body: not a recognised config reason
-        return False
-
-
 def _check_status(r: httpx.Response) -> None:
-    """Raise GeminiUnavailable for a service or config failure. Returns on a 200
-    and on any other 4xx, which means Gemini refused the media or request."""
-    code = r.status_code
-    if code == 200:
-        return
-    if (400 <= code < 500 and code not in (401, 403, 404, 429)
-            and not (code == 400 and _is_config_error(r))):
-        return
-    raise GeminiUnavailable(f"HTTP {code}")
+    """Return on a 200, and on a 413/415 (Gemini refused the media itself). Raise
+    GeminiUnavailable on every other status, including any 400: a dead API key is
+    a 400, so it is treated as a service/config problem, never as bad media."""
+    if r.status_code not in (200, 413, 415):
+        raise GeminiUnavailable(f"HTTP {r.status_code}")
 
 
 def is_configured() -> bool:
