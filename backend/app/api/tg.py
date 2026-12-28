@@ -12,7 +12,6 @@ import json
 import logging
 import threading
 import uuid
-from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
 
@@ -49,6 +48,8 @@ from app.services.pti import Verdict, pti_verdict, verdict_body
 router = APIRouter(prefix="/api/tg", tags=["telegram-webapp"])
 log = logging.getLogger(__name__)
 
+# Item standing in for "found an issue" answered with no part flagged.
+DRIVER_REPORT_KEY = "__driver_report__"
 MAX_PHOTOS = 60
 MAX_PHOTO_BYTES = 8_000_000
 MAX_VIDEO_BYTES = 50_000_000  # one walk-around clip uploaded in the mini-app
@@ -298,16 +299,7 @@ def _verdict(pti: PreTripInspection, ai_ran: bool) -> Verdict:
         # all ten parts again; with an AI run they still need a confirming read.
         present = {it.get("key") for it in items}
         items = items + [_blank_item(p) for p in tg.PTI_ITEMS if p["key"] not in present]
-    v = pti_verdict(items, mode, ai_ran, required_items=tg.PTI_ITEMS)
-    # "Found an issue" with no part flagged is stored only as fail + 0 defects
-    # (see submit). It is still a driver flag, so it must not turn into a pass.
-    if (pti.result == "fail" and pti.defect_count == 0
-            and not any(it.get("status") == "defect" for it in items)):
-        report = {"label": "Driver report", "reason": "the driver answered “found an issue”",
-                  "severity": "major"}
-        v = replace(v, result="fail", failing=[report, *v.failing],
-                    defect_count=v.defect_count + 1)
-    return v
+    return pti_verdict(items, mode, ai_ran, required_items=tg.PTI_ITEMS)
 
 
 # Inspections already finalized by this process, so a re-sent walk-around clip
@@ -459,7 +451,15 @@ async def submit(background: BackgroundTasks,
             "photos": [],
         })
     defects = [i for i in norm if i["status"] == "defect"]
-    result = "fail" if (defects or data.get("overall") == "found_issue") else "pass"
+    # The driver's own answer, for the response only: the stored verdict stays
+    # "pending" until finalize_pti has run the gate.
+    provisional = "fail" if (defects or data.get("overall") == "found_issue") else "pass"
+    # "Found an issue" with no part flagged must still fail the gate. Added after
+    # `defects`, so it opens no defect on the truck.
+    if (data.get("overall") == "found_issue"
+            and not any(i["status"] in ("defect", "skipped") for i in norm)):
+        norm.append({"key": DRIVER_REPORT_KEY, "label": "Driver report", "status": "defect",
+                     "note": "Driver reported an issue.", "photos": []})
 
     pti = PreTripInspection(
         owner_user_id=ctx.owner_user_id, vehicle_id=vehicle.id if vehicle else None,
@@ -472,7 +472,7 @@ async def submit(background: BackgroundTasks,
         trailer_unit=(trailer.unit_number if trailer else trailer_unit_in) or None,
         lat=lat, lng=lng,
         location_label=(str(data.get("location_label"))[:128] if data.get("location_label") else None),
-        result=result, defect_count=len(defects), items=norm, performed_at=utcnow(),
+        result="pending", defect_count=0, items=norm, performed_at=utcnow(),
     )
     db.add(pti)
     db.flush()  # need pti.id for the photo directory
@@ -533,11 +533,12 @@ async def submit(background: BackgroundTasks,
     # A video-mode inspection that's still waiting for its clip defers this —
     # the bot finalizes it once the driver sends the walk-around video.
     awaiting_video = pti.mode == "video" and pti.video_path is None
-    if ctx.chat_id and not awaiting_video:
-        background.add_task(_ack, ctx.chat_id)
+    if not awaiting_video:
+        if ctx.chat_id:
+            background.add_task(_ack, ctx.chat_id)
         background.add_task(finalize_pti, pti.id)
     # result/defects are the driver's own flags; the gated verdict follows in chat.
-    return {"ok": True, "result": result, "defects": len(defects), "photos": saved,
+    return {"ok": True, "result": provisional, "defects": len(defects), "photos": saved,
             "awaiting_video": awaiting_video, "analyzing": gemini.is_configured()}
 
 

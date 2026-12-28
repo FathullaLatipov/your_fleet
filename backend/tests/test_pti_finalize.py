@@ -273,7 +273,9 @@ def test_finalize_found_issue_without_a_flagged_part_still_fails(
         client, db, monkeypatch, tmp_path, posts):
     """The driver answered "found an issue" overall but flagged no part."""
     u = _owner(client, db, "fin9@example.com")
-    pti = _video_pti(db, u.id, tmp_path, result="fail", defect_count=0)
+    report = {"key": tg.DRIVER_REPORT_KEY, "label": "Driver report", "status": "defect",
+              "note": "Driver reported an issue.", "photos": []}
+    pti = _video_pti(db, u.id, tmp_path, items=[report], result="pending")
     monkeypatch.setattr(gemini, "analyze_video",
                         lambda *a, **kw: {k: dict(CLEAN) for k in KEYS})
 

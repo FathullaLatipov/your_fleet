@@ -7,6 +7,8 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import urlencode
 
+import pytest
+from app.config import Settings
 from app.models import (
     FleetDriver,
     InspectionDefect,
@@ -398,3 +400,82 @@ class TestSubmitTriggersFinalize:
         monkeypatch.setattr("app.services.telegram.make_client", no_token)
         _, pti = self._submit(client, db, "fin5@example.com", -9105)
         assert calls == [("finalize", pti.id)]
+
+
+class TestSubmitStoresPending:
+    """Submit never stores a terminal verdict: finalize_pti writes the gated one."""
+
+    def _wire(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("app.api.tg.get_settings", lambda: Settings(
+            media_dir=str(tmp_path), jwt_secret="test-secret",
+            frontend_url="https://fleet.test/"))
+        monkeypatch.setattr("app.services.gemini.is_configured", lambda: False)
+        posts = []
+        monkeypatch.setattr("app.services.telegram.make_client", lambda: object())
+        monkeypatch.setattr("app.services.telegram.send_analyzing_ack", lambda *a: None)
+        monkeypatch.setattr("app.services.telegram.post_result",
+                            lambda client, chat_id, text, url: posts.append(text))
+        return posts
+
+    def _submit(self, client, db, email, chat_id, items, overall="all_good"):
+        u, _ = fleet_user(client, db, email)
+        veh = Vehicle(owner_user_id=u.id, unit_number="31")
+        db.add(veh); db.commit()
+        tok = mint_token(db, u.id, chat_id=chat_id)
+        payload = {"vehicle_id": str(veh.id), "inspection_type": "pre",
+                   "overall": overall, "items": items}
+        r = client.post("/api/tg/submit", data={"t": tok, "payload": json.dumps(payload)})
+        assert r.status_code == 200, r.text
+        pti = db.execute(select(PreTripInspection).where(
+            PreTripInspection.owner_user_id == u.id)).scalar_one()
+        return r.json(), pti
+
+    def test_submit_stores_pending(self, client, db, monkeypatch, tmp_path):
+        self._wire(monkeypatch, tmp_path)
+        monkeypatch.setattr("app.api.tg.finalize_pti", lambda pti_id: None)
+        monkeypatch.setattr("app.api.tg._ack", lambda chat_id: None)
+        body, pti = self._submit(client, db, "pend1@example.com", -9201, [
+            {"key": "front", "label": "Front", "status": "defect"},
+            {"key": "tires", "label": "Tires", "status": "ok"}])
+        assert pti.result == "pending" and pti.defect_count == 0
+        assert body["result"] == "fail" and body["defects"] == 1
+
+    def test_submit_without_chat_still_finalizes(self, client, db, monkeypatch, tmp_path):
+        posts = self._wire(monkeypatch, tmp_path)
+        monkeypatch.setattr("app.api.tg._ack",
+                            lambda chat_id: pytest.fail("acked a missing chat"))
+        _, pti = self._submit(client, db, "pend2@example.com", 0, [])
+        assert pti.result == "fail" and posts == []  # nothing captured: fail closed
+
+    def test_found_issue_adds_synthetic_item_and_no_defect_row(
+            self, client, db, monkeypatch, tmp_path):
+        posts = self._wire(monkeypatch, tmp_path)
+        body, pti = self._submit(client, db, "pend3@example.com", -9203, [
+            {"key": "front", "label": "Front", "status": "ok"}], overall="found_issue")
+        assert body["result"] == "fail" and body["defects"] == 0
+        report = next(i for i in pti.items if i["key"] == "__driver_report__")
+        assert report == {"key": "__driver_report__", "label": "Driver report",
+                          "status": "defect", "note": "Driver reported an issue.",
+                          "photos": []}
+        assert db.execute(select(InspectionDefect).where(
+            InspectionDefect.pti_id == pti.id)).first() is None
+        # finalize_pti ran (AI off) once the response was sent.
+        assert pti.result == "fail"
+        assert "❌" in posts[0] and "Driver report" in posts[0]
+
+    @pytest.mark.parametrize("flag", ["defect", "skipped"])
+    def test_found_issue_with_a_flagged_part_adds_no_synthetic_item(
+            self, client, db, monkeypatch, tmp_path, flag):
+        self._wire(monkeypatch, tmp_path)
+        _, pti = self._submit(client, db, f"pend4{flag}@example.com", -9204, [
+            {"key": "front", "label": "Front", "status": flag}], overall="found_issue")
+        assert [i["key"] for i in pti.items] == ["front"]
+
+    def test_report_returns_pending(self, client, db):
+        from app.api.tg import report_sig
+        u, _ = fleet_user(client, db, "pend5@example.com")
+        pti = PreTripInspection(owner_user_id=u.id, unit_number="104", driver_name="Jay",
+                                inspection_type="pre", result="pending", defect_count=0, items=[])
+        db.add(pti); db.commit()
+        r = client.get(f"/api/tg/report/{pti.id}", params={"k": report_sig(pti.id)})
+        assert r.status_code == 200 and r.json()["result"] == "pending"

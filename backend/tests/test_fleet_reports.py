@@ -258,6 +258,15 @@ class TestInspectionHistory:
             defect_count=sum(1 for i in items if i["status"] == "defect"),
             items=items, performed_at=when))
 
+    def test_pending_counts_as_not_passed(self, client, db):
+        from datetime import datetime, timezone
+        owner, h = fleet_user(client, db, "rep-pend@example.com")
+        v = add_vehicle(client, h, unit="H1")
+        self._pti(db, owner, v, datetime(2026, 12, 1, 9, tzinfo=timezone.utc), result="pending")
+        db.commit()
+        r = client.get("/api/fleet/pti/history", headers=h, params={"month": "2026-12"})
+        assert r.json()["totals"]["passed"] == 0 and r.json()["totals"]["failed"] == 1
+
     def test_weeks_and_criteria(self, client, db):
         from datetime import datetime, timezone
         owner, h = fleet_user(client, db, "rep-hist@example.com")
