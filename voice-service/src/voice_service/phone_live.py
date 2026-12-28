@@ -144,7 +144,8 @@ class PhoneCall:
         self._idle = True  # the thinker is waiting for words, not answering any
         self._partial = ""  # caller words heard since the last final
         # Caller words that never reached the model (STT lost them, taken for the room,
-        # only asked to be repeated, the model failed): cleared by its next answer.
+        # only asked to be repeated, the model failed). Latched for the call: a later
+        # answer does not mean the model saw them.
         self._unanswered = False
         # The call ended with caller words not yet answered (maybe a refusal to be
         # recorded): the recording is not kept (app._should_keep_recording).
@@ -435,7 +436,8 @@ class PhoneCall:
                 clock.extra["wait_ms"] = round((now - arrived) * 1000)
             self.transcript.append({"who": "caller", "text": final.text})
             if unclear(final.text, self.language):
-                self._unanswered = True  # until they say it again and are answered
+                if not closing(final.text):
+                    self._unanswered = True  # the model never sees these words
                 clock.first_text = time.monotonic()
                 again = repeat_line(self.language, self.repeats)
                 self.transcript.append({"who": "agent", "text": again})
@@ -468,7 +470,6 @@ class PhoneCall:
                     clock.extra["ends_call"] = True
                     await self._speech.put((turn, END))
                     continue
-                self._unanswered = False
                 said = {"who": "agent", "text": result.text}
                 if clock.extra.get("interrupted"):
                     said["interrupted"] = True

@@ -439,7 +439,9 @@ async def test_words_taken_for_the_room_are_unheard(phone):
     assert brain.heard == [] and row["unheard"] is True
 
 
-async def test_lost_stt_words_are_unheard_until_the_shop_is_answered_again(phone):
+async def test_lost_stt_words_stay_unheard_even_after_the_shop_is_answered_again(phone):
+    # A later answer does not mean the model saw the lost words (they may have been a
+    # refusal), so the loss is latched for the call.
     brain = HeardBrain()
     row = await _ends_after_one_utterance(phone, brain, DeafStream, 0.25)
     assert row["unheard"] is True
@@ -455,7 +457,37 @@ async def test_lost_stt_words_are_unheard_until_the_shop_is_answered_again(phone
         assert (await call.until("mark"))[-1]["mark"]["name"] == "turn-1"
         await call.mark("turn-1")
         row = await call.stop()
-    assert brain.heard == ["About 400 dollars."] and row["unheard"] is False
+    assert brain.heard == ["About 400 dollars."] and row["unheard"] is True
+
+
+class LossMidReplyBrain(HeardBrain):
+    """The STT reports a loss while this brain is still answering."""
+
+    def __init__(self, during):
+        super().__init__()
+        self.during = during
+
+    async def reply(self, text, on_sentence, on_first_text):
+        self.during()
+        await asyncio.sleep(0)
+        return await super().reply(text, on_sentence, on_first_text)
+
+
+async def test_a_loss_reported_while_the_model_answers_stays_unheard(phone):
+    phone.phone_filler_ms = 0
+
+    def stt_breaks():
+        FakeStream.instances[-1].on_error("STT: connection closed")
+
+    async with DirectCall(phone, brain=LossMidReplyBrain(stt_breaks), stt=FakeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(1.0))
+        assert (await call.until("mark"))[-1]["mark"]["name"] == "turn-1"
+        await call.mark("turn-1")
+        row = await call.stop()
+    assert row["unheard"] is True
 
 
 async def test_an_answered_call_has_nothing_unheard(phone):
