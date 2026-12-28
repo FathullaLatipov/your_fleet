@@ -131,6 +131,23 @@ def backchannel(text: str) -> bool:
     return 0 < len(said) <= 3 and all(w in _ACKS for w in said)
 
 
+# What a shop says while the agent says goodbye: nothing in it needs an answer. Anything
+# else over the goodbye ("Wait, don't record this") goes to the model.
+_CLOSINGS = {
+    "bye", "bye-bye", "goodbye", "good", "thanks", "thank", "you", "too", "have", "a",
+    "nice", "great", "day", "one", "night", "evening", "weekend", "take", "care", "see",
+    "ya", "later", "cheers", "alright", "all", "right", "ok", "okay", "sure", "no",
+    "problem", "you're", "welcome", "appreciate", "it", "same", "to", "likewise", "yes",
+    "yeah", "yep", "mhm", "uh-huh", "talk", "soon", "will", "do", "then", "rahmat", "xayr",
+}  # fmt: skip
+
+
+def closing(text: str) -> bool:
+    """ "Okay, bye.", "Thanks, you too!": a goodbye, not something to answer."""
+    said = words(text)
+    return bool(said) and all(w in _CLOSINGS for w in said)
+
+
 def stray(text: str) -> bool:
     """Nothing to answer mid-call: no words at all, or a greeting out of nowhere."""
     return not words(text) or bool(_GREETING.match(text.strip()))

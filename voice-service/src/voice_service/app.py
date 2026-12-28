@@ -277,11 +277,18 @@ async def _finalize(
         phone.actions, phone.transcript, report, answered=answered, voicemail=voicemail
     )
     token = settings.voice_service_token
-    # Fail-closed consent: keep the audio only for outcomes we retain and only if the shop
-    # never declined at any point; otherwise finalize() deletes it and returns None.
+    # Fail-closed consent: keep the audio only for outcomes we retain, only if the shop
+    # never declined at any point, and only if nothing it said was left unanswered when
+    # the call ended; otherwise finalize() deletes it and returns None.
+    unheard = bool(getattr(phone, "unheard", False))
+    if unheard:
+        log.info("call ended with caller words unanswered; recording not kept call_id=%s",
+                 job.call_id)  # fmt: skip
     recording_path = None
     try:
-        recording_path = recorder.finalize(_should_keep_recording(body["outcome"], phone.actions))
+        recording_path = recorder.finalize(
+            _should_keep_recording(body["outcome"], phone.actions, unheard=unheard)
+        )
     except Exception:
         log.error("recording finalize failed call_id=%s", job.call_id)
     try:
@@ -307,9 +314,12 @@ async def _finalize(
 _KEEP_OUTCOMES = {"quoted", "no_quote", "callback_requested"}
 
 
-def _should_keep_recording(outcome: str, actions) -> bool:
+def _should_keep_recording(outcome: str, actions, unheard: bool = False) -> bool:
     """Consent is a one-way latch: any "declined" set_outcome during the call forbids
-    keeping the audio, even if the final outcome differs."""
+    keeping the audio, even if the final outcome differs. `unheard`: the call ended
+    before the model answered the shop's last words, so a refusal may be missing."""
+    if unheard:
+        return False
     # phone.actions are {"name", "input"} dicts (the shape build_result reads).
     declined = any(
         a.get("name") == "set_outcome" and (a.get("input") or {}).get("outcome") == "declined"

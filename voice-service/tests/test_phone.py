@@ -298,6 +298,97 @@ async def test_the_agent_hangs_up_after_its_goodbye_even_if_the_shop_says_bye_ov
     assert row["barge_ins"] == 0
 
 
+class RefusalOverGoodbyeStream(GoodbyeStream):
+    """Three answers, then a refusal spoken over the agent's goodbye."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        for at, text in (
+            (16000, "Hi, Joe's Truck Repair."),
+            (32000, "About 400 dollars."),
+            (48000, "Tomorrow at nine."),
+            (64000, "Wait, please don't record this."),
+        ):
+            if before < at <= self.pushed:
+                self.on_final(Final(text, 0.1, 0.9))
+
+
+async def test_words_over_the_goodbye_that_need_an_answer_reach_the_model(phone):
+    # Only closings are dropped over the goodbye: a refusal to be recorded must reach
+    # the model, or it never sets "declined" and the recording is kept.
+    from voice_service.brain import Action
+
+    phone.phone_filler_ms = 0
+    brain = HeardBrain([Action("end_call", {"reason": "done"})])
+    async with DirectCall(phone, brain=brain, stt=RefusalOverGoodbyeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        for turn in (1, 2, 3):
+            await call.audio(silence_ulaw(0.5))
+            assert (await call.until("mark"))[-1]["mark"]["name"] == f"turn-{turn}"
+            if turn < 3:
+                await call.mark(f"turn-{turn}")
+        await call.audio(silence_ulaw(0.5))  # the refusal, over the goodbye
+        reply = await call.until("mark")
+        assert reply[0]["event"] == "clear" and reply[-1]["mark"]["name"] == "turn-4"
+        await call.mark("turn-3")  # the cut goodbye's late mark ends nothing
+        assert not call.hung_up
+        await call.mark("turn-4")
+        row = await call.stop()
+    # ...with the usual note that its goodbye was cut off
+    assert brain.heard[-1].startswith("Wait, please don't record this.\n")
+    assert call.hung_up == [True]
+    assert row["turns"][3].get("end_call_withdrawn") is True
+
+
+class StuckBrain(HeardBrain):
+    """Still thinking when the call ends."""
+
+    async def reply(self, text, on_sentence, on_first_text):
+        self.heard.append(text)
+        await asyncio.Event().wait()
+
+
+async def test_speech_still_being_answered_when_the_call_ends_is_flagged(phone):
+    # The answer to it (maybe a "declined") will never come: the recording must not be
+    # kept on a consent decision that was never made.
+    phone.phone_filler_ms = 0
+    async with DirectCall(phone, brain=StuckBrain(), stt=FakeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(1.0))
+        await asyncio.sleep(0.1)
+        row = await call.stop()
+    assert row["unheard"] is True
+
+
+async def test_words_not_yet_transcribed_when_the_call_ends_are_flagged(phone):
+    phone.phone_filler_ms = 0
+    async with DirectCall(phone, brain=HeardBrain(), stt=FakeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(0.5))  # a partial ("Bizda o'n beshta"), no final yet
+        await asyncio.sleep(0.05)
+        row = await call.stop()
+    assert row["unheard"] is True
+
+
+async def test_an_answered_call_has_nothing_unheard(phone):
+    phone.phone_filler_ms = 0
+    async with DirectCall(phone, brain=HeardBrain(), stt=FakeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(1.0))
+        assert (await call.until("mark"))[-1]["mark"]["name"] == "turn-1"
+        await call.mark("turn-1")
+        row = await call.stop()
+    assert row["unheard"] is False
+
+
 async def test_wanting_a_manager_does_not_hang_up(phone):
     from voice_service.brain import Action
 

@@ -72,3 +72,14 @@ def test_filler_alone_is_not_an_answer():
     assert not only_fillers("Yeah.") and not only_fillers("Okay.")  # a yes is an answer
     assert not only_fillers("The office.") and not only_fillers("Two days.")
     assert not only_fillers("") and not only_fillers("...")
+
+
+def test_closing_words_need_no_answer_but_a_request_does():
+    from voice_service.speech.guard import closing
+
+    for text in ("Goodbye.", "Okay, bye.", "Thanks, you too!", "Thank you, have a great day.",
+                 "Alright, take care.", "Mhm, bye-bye."):
+        assert closing(text), text
+    for text in ("Wait, please don't record this.", "Hold on, one more thing.",
+                 "Hello?", "", "...", "Delete that recording."):
+        assert not closing(text), text

@@ -176,6 +176,24 @@ def test_finish_runs_even_if_finalize_raises(tmp_path, monkeypatch):
     assert out[0].done["call-1"].is_set()  # store.finish ran
 
 
+def test_speech_unanswered_at_hang_up_deletes_the_recording(tmp_path, monkeypatch):
+    # Fail closed: the shop may have been refusing to be recorded when the call ended.
+    from tests.test_stream import QuoteBrain
+    from voice_service.phone_live import PhoneCall
+
+    close = PhoneCall.close
+
+    async def close_with_words_pending(self):
+        report = await close(self)
+        self.unheard = True
+        return report
+
+    monkeypatch.setattr(PhoneCall, "close", close_with_words_pending)
+    puts = _run_recorded_call(tmp_path, monkeypatch, True, QuoteBrain())
+    assert puts == []
+    assert list(tmp_path.iterdir()) == []
+
+
 def _act(outcome):
     return {"name": "set_outcome", "input": {"outcome": outcome}}
 
@@ -190,6 +208,7 @@ def test_keep_rule():
     assert not keep("wrong_number", [_act("wrong_number")])
     for o in ("no_answer", "busy", "failed", "", "weird"):
         assert not keep(o, [])
+    assert not keep("quoted", [_act("quoted")], unheard=True)
 
 
 def test_mix_places_chunks_at_their_time_offsets(tmp_path):

@@ -41,6 +41,7 @@ from voice_service.prompts import (
 from voice_service.speech.azure_stream import Final
 from voice_service.speech.guard import (
     backchannel,
+    closing,
     ends_sentence,
     only_fillers,
     stray,
@@ -140,6 +141,11 @@ class PhoneCall:
         self._heard_at = 0.0  # last partial transcript: the caller is talking
         self._stt_punctuates = False  # seen a final end in a full stop on this call
         self._cut_off = False  # the caller stopped the agent mid-reply; the model is told
+        self._idle = True  # the thinker is waiting for words, not answering any
+        self._partial = ""  # caller words heard since the last final
+        # The call ended with caller words not yet answered (maybe a refusal to be
+        # recorded): the recording is not kept (app._should_keep_recording).
+        self.unheard = False
 
     # -- Twilio events -------------------------------------------------------------
 
@@ -287,10 +293,12 @@ class PhoneCall:
 
     def _on_final(self, final: Final) -> None:
         final.arrived = time.monotonic()  # for the turn's stt_ms / wait_ms
+        self._partial = ""
         self._finals.put_nowait(final)
 
     def _on_partial(self, text: str) -> None:
         self._heard_at = time.monotonic()
+        self._partial = text
         talking = text == STILL_TALKING or len(text.strip()) >= BARGE_IN_CHARS
         if self.speaking_turn is not None and talking:
             asyncio.get_running_loop().create_task(self._barge_in())
@@ -347,23 +355,17 @@ class PhoneCall:
 
     async def _thinker(self) -> None:
         while True:
+            self._idle = True
             final = await self._finals.get()
+            self._idle = False
             if voicemail(final.text):
                 # Talking to a machine leaves our pitch on someone's voicemail and costs
                 # minutes: hang up at once, the lead counts as not answered.
                 self.transcript.append({"who": "caller", "text": final.text, "voicemail": True})
                 self.voicemail = True
                 self.ended = "voicemail"
+                self._idle = True  # a machine: nothing left to answer
                 await self._end()
-                continue
-            ending = self.clocks.get(self.turn)
-            if self.busy and ending is not None and ending.extra.get("ends_call"):
-                # The agent's goodbye is on its way or playing. "Goodbye." over it must
-                # not start a new turn, or the hang-up after the goodbye never comes
-                # (test call 4, 2026-12-24: three more rounds of goodbyes).
-                self.transcript.append(
-                    {"who": "caller", "text": final.text, "ignored": True, "over_goodbye": True}
-                )
                 continue
             over_agent = self.busy and self.speaking_turn is not None
             if self._background(final, over_agent):
@@ -375,6 +377,21 @@ class PhoneCall:
                 if self._cut_off and not over_agent:
                     await self._resume()
                 continue
+            ending = self.clocks.get(self.turn)
+            if self.busy and ending is not None and ending.extra.get("ends_call"):
+                if closing(final.text):
+                    # "Goodbye." over the agent's goodbye must not start a new turn, or
+                    # the hang-up after the goodbye never comes (test call 4,
+                    # 2026-12-24: three more rounds of goodbyes).
+                    self.transcript.append(
+                        {"who": "caller", "text": final.text, "ignored": True,
+                         "over_goodbye": True}
+                    )  # fmt: skip
+                    continue
+                # Anything else ("Wait, don't record this") is answered: the agent's
+                # goodbye is cut and the call goes on, so a refusal reaches the model.
+                del ending.extra["ends_call"]
+                ending.extra["end_call_withdrawn"] = True
             if over_agent:
                 if backchannel(final.text):
                     continue  # "ha", "xo'p" over the agent: listening, not a turn
@@ -582,6 +599,17 @@ class PhoneCall:
 
     # -- shutdown ------------------------------------------------------------------------
 
+    def _words_unanswered(self) -> bool:
+        """At the end of the call: caller words the model has not finished answering (a
+        reply in flight, finals queued, or words heard but not yet transcribed). Their
+        answer, maybe a "declined", will never come. Goodbyes don't count."""
+        pending = [self._partial] if self._partial else []
+        while not self._finals.empty():
+            pending.append(self._finals.get_nowait().text)
+        return not self._idle or any(
+            text == STILL_TALKING or (words(text) and not closing(text)) for text in pending
+        )
+
     def report(self) -> dict:
         return {
             "at": time.time(),
@@ -598,9 +626,11 @@ class PhoneCall:
             "language_switches": self.language_switches,
             "fillers": self.fillers_played,
             "error": self.error or None,
+            "unheard": self.unheard,
         }
 
     async def close(self) -> dict:
+        self.unheard = self._words_unanswered()
         for task in self._tasks + self._fetchers:
             task.cancel()
         for task in self._tasks + self._fetchers:
