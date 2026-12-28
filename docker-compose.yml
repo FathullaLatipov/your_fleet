@@ -117,6 +117,9 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
       TELEGRAM_BOT_USERNAME: ${TELEGRAM_BOT_USERNAME:-}
       FRONTEND_URL: ${FRONTEND_URL:-https://your-fleet.vercel.app}
+      # The bot reviews chat-sent walk-around clips itself (finalize_pti).
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-lite-latest}
       # Shop-calling: the bot's "Find shops (AI quotes)" button dials via the
       # same engine. PUBLIC_API_BASE lets the voice-service post results back to
       # the API (the bot process has no request to derive it from).
