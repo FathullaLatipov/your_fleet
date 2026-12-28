@@ -102,11 +102,12 @@ def test_api_error_is_logged_not_silent(monkeypatch, caplog):
     assert "429" in caplog.text and "quota exceeded" in caplog.text
 
 
-# --- unreachable (raise) vs reached-but-unusable (None) ---
+# --- service/config problem (raise) vs unusable 200 answer / media (None) ---
 
 _PHOTO = b"\xff\xd8\xffdata"
 _ITEMS = [{"key": "front", "label": "Front of truck"}]
-_UNREACHABLE = [401, 403, 429, 500, 503]
+# 400 is how Gemini reports a dead API key, 404 a wrong model name.
+_UNREACHABLE = [201, 400, 401, 403, 404, 413, 429, 500, 503]
 
 
 class _BadJson(_Resp):
@@ -143,10 +144,9 @@ def test_analyze_photo_transport_error_raises_without_secrets(monkeypatch, caplo
 
 
 @pytest.mark.parametrize("resp", [
-    _Resp(400, text="bad image"), _Resp(404, text="no model"),
     _BadJson(200), _answer("not json"), _answer("[1]"), _Resp(200, {}),
     _Resp(200, {"candidates": [{"content": {"parts": ["x"]}}]}),
-], ids=["400", "404", "body-not-json", "text-not-json", "text-not-object",
+], ids=["body-not-json", "text-not-json", "text-not-object",
         "no-candidates", "part-not-object"])
 def test_analyze_photo_rejected_returns_none(monkeypatch, resp):
     _with_key(monkeypatch, resp)
@@ -217,9 +217,14 @@ def _video(monkeypatch, start=None, fin=None, poll=None, generate=None):
     {"generate": httpx.ConnectError("x")},
     {"generate": _Resp(503, text="down")},
     {"generate": _Resp(403, text="denied")},
+    {"start": _Resp(400, text="API_KEY_INVALID")},
+    {"fin": _Resp(400, text="bad file")},
+    {"generate": _Resp(400, text="cannot decode")},
+    {"generate": _Resp(404, text="no model")},
 ], ids=["start-transport", "start-503", "finalize-transport", "finalize-429",
         "poll-transport", "poll-500", "generate-transport", "generate-503",
-        "generate-403"])
+        "generate-403", "start-400", "finalize-400", "generate-400",
+        "generate-404"])
 def test_analyze_video_unreachable_raises(monkeypatch, fail):
     _video(monkeypatch, **fail)
     with pytest.raises(gemini.GeminiUnavailable):
@@ -227,25 +232,37 @@ def test_analyze_video_unreachable_raises(monkeypatch, fail):
 
 
 @pytest.mark.parametrize("fail", [
-    {"start": _Resp(400, text="bad file")},
     {"start": _Resp(200)},  # no upload URL
-    {"fin": _Resp(400, text="bad file")},
     {"fin": _BadJson(200)},
     {"fin": _Resp(200, ["x"])},
     {"fin": _file("FAILED")},
     {"fin": _file("PROCESSING"), "poll": _file("FAILED")},
     {"fin": _file("PROCESSING"), "poll": _file("PROCESSING")},  # times out
-    {"generate": _Resp(400, text="cannot decode")},
     {"generate": _BadJson(200)},
     {"generate": _answer("{}")},
     {"generate": _answer('{"items": []}')},
-], ids=["start-400", "start-no-url", "finalize-400", "finalize-not-json",
+    {"generate": _answer('{"items": [{"key": ["front"]}]}')},
+], ids=["start-no-url", "finalize-not-json",
         "finalize-not-object", "failed", "poll-failed", "poll-timeout",
-        "generate-400", "generate-not-json", "generate-no-items",
-        "generate-empty-items"])
+        "generate-not-json", "generate-no-items", "generate-empty-items",
+        "generate-unhashable-key"])
 def test_analyze_video_rejected_returns_none(monkeypatch, fail):
     _video(monkeypatch, **fail)
     assert gemini.analyze_video(b"mp4", _ITEMS) is None
+
+
+@pytest.mark.parametrize("status", [400, 404])
+def test_analyze_video_poll_error_raises_at_once(monkeypatch, status):
+    _video(monkeypatch, fin=_file("PROCESSING"))
+    polls = []
+
+    def get(*a, **kw):
+        polls.append(1)
+        return _Resp(status, {}, text="gone")
+    monkeypatch.setattr(gemini.httpx, "get", get)
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_video(b"mp4", _ITEMS)
+    assert len(polls) == 1
 
 
 def test_analyze_video_success_returns_findings(monkeypatch):
