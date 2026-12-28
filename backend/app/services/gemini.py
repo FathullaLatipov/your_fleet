@@ -180,7 +180,7 @@ def _normalize(out: dict) -> dict:
         "severity": severity,
         "description": str(out.get("description") or "")[:300],
         "seen": str(out.get("seen") or "")[:120],
-        "matches": out.get("matches") is not False,
+        "matches": out.get("matches") is True,  # unconfirmed unless said so
     }
 
 

@@ -9,7 +9,10 @@ import hashlib
 import hmac
 import html
 import json
+import logging
+import threading
 import uuid
+from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
 
@@ -41,8 +44,10 @@ from app.models import (
 )
 from app.services import gemini
 from app.services import telegram as tg
+from app.services.pti import Verdict, pti_verdict, verdict_body
 
 router = APIRouter(prefix="/api/tg", tags=["telegram-webapp"])
+log = logging.getLogger(__name__)
 
 MAX_PHOTOS = 60
 MAX_PHOTO_BYTES = 8_000_000
@@ -164,22 +169,28 @@ def report_sig(pti_id) -> str:
     return hmac.new(key, str(pti_id).encode(), hashlib.sha256).hexdigest()[:32]
 
 
+def _result_link(pti_id, unit: str | None, driver: str | None,
+                 itype: str) -> tuple[str, str]:
+    """(summary line, read-only report URL) for a result posted to the chat."""
+    base = get_settings().frontend_url.rstrip("/")
+    url = f"{base}/tg/report?id={pti_id}&k={report_sig(pti_id)}"
+    label = "Post-trip" if itype == "post" else "Pre-trip"
+    # The message is sent with parse_mode=HTML; escape every value that came
+    # from a driver (name) or free-form field so it can't inject markup.
+    who = f" · {html.escape(driver)}" if driver else ""
+    where = f" — Unit #{html.escape(unit)}" if unit else ""
+    return f"<b>{label} inspection done</b>{where}{who}", url
+
+
 def _post_back(chat_id: int, pti_id, unit: str | None, driver: str | None,
                itype: str, result: str, defects: int) -> None:
     """Best-effort: post the result back to the chat the inspection was launched
     from, with a link to the read-only report. Never raises into the request."""
     try:
-        base = get_settings().frontend_url.rstrip("/")  # stubbed in tests -> aborts here
-        url = f"{base}/tg/report?id={pti_id}&k={report_sig(pti_id)}"
-        label = "Post-trip" if itype == "post" else "Pre-trip"
+        summary, url = _result_link(pti_id, unit, driver, itype)  # stubbed in tests -> aborts here
         outcome = "✅ All clear" if result == "pass" else f"⚠️ {defects} issue(s) flagged"
-        # The message is sent with parse_mode=HTML; escape every value that came
-        # from a driver (name) or free-form field so it can't inject markup.
-        who = f" · {html.escape(driver)}" if driver else ""
-        where = f" — Unit #{html.escape(unit)}" if unit else ""
-        text = f"{outcome}\n<b>{label} inspection done</b>{where}{who}"
         _client = tg.make_client()
-        tg.post_result(_client, chat_id, text, url)
+        tg.post_result(_client, chat_id, f"{outcome}\n{summary}", url)
     except Exception:
         pass
 
@@ -188,43 +199,47 @@ AI_PHOTOS_PER_ITEM = 3
 _MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
 
 
+def _fill_photo_ai(pti: PreTripInspection) -> bool:
+    """Ask Gemini about each photographed item and attach its read to
+    `items[].ai`. True if at least one usable answer came back."""
+    media_root = Path(get_settings().media_dir)
+    answered = False
+    for it in pti.items or []:
+        if it.get("status") == "defect":  # driver already flagged it
+            continue
+        label = it.get("label") or it.get("key") or "truck part"
+        verdict = None
+        for rel in (it.get("photos") or [])[:AI_PHOTOS_PER_ITEM]:
+            fpath = media_root / rel.replace("/media/", "", 1)
+            try:
+                content = fpath.read_bytes()
+            except OSError:
+                continue
+            mime = _MIME.get(fpath.suffix.lower().lstrip("."), "image/jpeg")
+            res = gemini.analyze_photo(content, label, mime)
+            if res is None:
+                continue
+            if verdict is None:
+                verdict = res
+            if res.get("defect"):
+                verdict = res  # a flagged photo wins over a clean one
+                break
+        # Keep the verdict even when it's clean, so the manager can see the
+        # photo was actually reviewed (a defect is still only a suggestion).
+        if verdict is not None:
+            it["ai"] = verdict
+            answered = True
+    if answered:
+        flag_modified(pti, "items")
+    return answered
+
+
 def _analyze_pti(pti_id) -> None:
     """Background: ask Gemini about each photographed item and attach a defect
     SUGGESTION (never a confirmed defect) for the manager to review."""
-    media_root = Path(get_settings().media_dir)
     with SessionLocal() as db:
         pti = db.get(PreTripInspection, pti_id)
-        if pti is None:
-            return
-        items = pti.items or []
-        changed = False
-        for it in items:
-            if it.get("status") == "defect":  # driver already flagged it
-                continue
-            label = it.get("label") or it.get("key") or "truck part"
-            verdict = None
-            for rel in (it.get("photos") or [])[:AI_PHOTOS_PER_ITEM]:
-                fpath = media_root / rel.replace("/media/", "", 1)
-                try:
-                    content = fpath.read_bytes()
-                except OSError:
-                    continue
-                mime = _MIME.get(fpath.suffix.lower().lstrip("."), "image/jpeg")
-                res = gemini.analyze_photo(content, label, mime)
-                if res is None:
-                    continue
-                if verdict is None:
-                    verdict = res
-                if res.get("defect"):
-                    verdict = res  # a flagged photo wins over a clean one
-                    break
-            # Keep the verdict even when it's clean, so the manager can see the
-            # photo was actually reviewed (a defect is still only a suggestion).
-            if verdict is not None:
-                it["ai"] = verdict
-                changed = True
-        if changed:
-            flag_modified(pti, "items")
+        if pti is not None and _fill_photo_ai(pti):
             db.commit()
 
 
@@ -232,38 +247,116 @@ _VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime",
                "webm": "video/webm", "avi": "video/x-msvideo"}
 
 
+def _fill_video_ai(pti: PreTripInspection) -> bool:
+    """Have Gemini review the walk-around clip against the checklist and attach
+    its reads to `items[].ai`. True if a usable answer came back."""
+    if not pti.video_path:
+        return False
+    fpath = Path(get_settings().media_dir) / pti.video_path.replace("/media/", "", 1)
+    try:
+        content = fpath.read_bytes()
+    except OSError:
+        return False
+    mime = _VIDEO_MIME.get(fpath.suffix.lower().lstrip("."), "video/mp4")
+    findings = gemini.analyze_video(content, tg.PTI_ITEMS, mime)
+    if not findings:
+        return False
+    # Build the full checklist so the report shows every part; attach the AI
+    # read where Gemini had one. Status stays "ok" — a defect is only a
+    # suggestion until the manager confirms it (same as photo mode). Parts the
+    # driver already reported keep their status and note.
+    existing = {it.get("key"): it for it in (pti.items or [])}
+    items = []
+    for part in tg.PTI_ITEMS:
+        entry = existing.pop(part["key"], None) or _blank_item(part)
+        f = findings.get(part["key"])
+        if f is not None:
+            entry["ai"] = f
+        items.append(entry)
+    pti.items = items + list(existing.values())
+    flag_modified(pti, "items")
+    return True
+
+
+def _blank_item(part: dict) -> dict:
+    return {"key": part["key"], "label": part["label"],
+            "status": "ok", "note": "", "photos": []}
+
+
 def _analyze_pti_video(pti_id) -> None:
     """Background: have Gemini review the walk-around video against the checklist
     and attach per-item defect SUGGESTIONS (a manager still confirms each one).
     Video-mode inspections carry no per-item photos, so this is their AI pass."""
-    media_root = Path(get_settings().media_dir)
     with SessionLocal() as db:
         pti = db.get(PreTripInspection, pti_id)
-        if pti is None or not pti.video_path:
+        if pti is not None and _fill_video_ai(pti):
+            db.commit()
+
+
+def _verdict(pti: PreTripInspection, ai_ran: bool) -> Verdict:
+    mode = "video" if pti.mode == "video" else "photo"
+    items = pti.items or []
+    if mode == "video":
+        # A walk-around has no per-part checklist from the driver: an unlisted
+        # part is one they didn't flag. Without this an AI outage would ask for
+        # all ten parts again; with an AI run they still need a confirming read.
+        present = {it.get("key") for it in items}
+        items = items + [_blank_item(p) for p in tg.PTI_ITEMS if p["key"] not in present]
+    v = pti_verdict(items, mode, ai_ran, required_items=tg.PTI_ITEMS)
+    # "Found an issue" with no part flagged is stored only as fail + 0 defects
+    # (see submit). It is still a driver flag, so it must not turn into a pass.
+    if (pti.result == "fail" and pti.defect_count == 0
+            and not any(it.get("status") == "defect" for it in items)):
+        report = {"label": "Driver report", "reason": "the driver answered “found an issue”",
+                  "severity": "major"}
+        v = replace(v, result="fail", failing=[report, *v.failing],
+                    defect_count=v.defect_count + 1)
+    return v
+
+
+# Inspections already finalized by this process, so a re-sent walk-around clip
+# can't post twice. In memory on purpose (no migration): each inspection is
+# finalized by one process (API for the submit, bot for a chat clip). A restart
+# forgets it, but the triggers don't come back: a submit happens once, and the
+# bot only takes a clip for an inspection that has none yet.
+_finalized: set = set()
+_finalized_lock = threading.Lock()  # callers run on worker threads
+
+
+def finalize_pti(pti_id) -> None:
+    """Background: AI-review an inspection, store the gated verdict and post it
+    to the chat. At most once per inspection."""
+    with SessionLocal() as db:
+        pti = db.get(PreTripInspection, pti_id)
+        if pti is None:
             return
-        fpath = media_root / pti.video_path.replace("/media/", "", 1)
+        with _finalized_lock:
+            if pti.id in _finalized:
+                return
+            _finalized.add(pti.id)
         try:
-            content = fpath.read_bytes()
-        except OSError:
+            ai_ran = False
+            if gemini.is_configured():
+                fill = _fill_video_ai if pti.mode == "video" else _fill_photo_ai
+                try:
+                    ai_ran = fill(pti)
+                except Exception:  # never leave the driver without a verdict
+                    log.exception("PTI AI review failed for %s", pti.id)
+            v = _verdict(pti, ai_ran)
+            pti.result, pti.defect_count = v.result, v.defect_count
+            db.commit()
+        except Exception:
+            with _finalized_lock:
+                _finalized.discard(pti.id)  # nothing was posted: allow a retry
+            raise
+        if not pti.chat_id:
             return
-        mime = _VIDEO_MIME.get(fpath.suffix.lower().lstrip("."), "video/mp4")
-        findings = gemini.analyze_video(content, tg.PTI_ITEMS, mime)
-        if not findings:
-            return
-        # Build the full checklist so the report shows every part; attach the AI
-        # read where Gemini had one. Status stays "ok" — a defect is only a
-        # suggestion until the manager confirms it (same as photo mode).
-        items = []
-        for it in tg.PTI_ITEMS:
-            entry = {"key": it["key"], "label": it["label"],
-                     "status": "ok", "note": "", "photos": []}
-            f = findings.get(it["key"])
-            if f is not None:
-                entry["ai"] = f
-            items.append(entry)
-        pti.items = items
-        flag_modified(pti, "items")
-        db.commit()
+        try:
+            summary, url = _result_link(pti.id, pti.unit_number, pti.driver_name,
+                                        pti.inspection_type)
+            tg.post_result(tg.make_client(), pti.chat_id, f"{verdict_body(v)}\n{summary}", url)
+        except Exception:
+            log.exception("PTI verdict post failed for %s", pti.id)
 
 
 def _float(v) -> float | None:

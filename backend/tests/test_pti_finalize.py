@@ -1,0 +1,296 @@
+"""finalize_pti: Gemini review -> gated verdict -> one chat post."""
+import pytest
+from app.api import tg
+from app.config import Settings
+from app.models import InspectionDefect, PreTripInspection
+from app.services import gemini
+from app.services import telegram as tgsvc
+from sqlalchemy import select
+from tests.test_api import client  # noqa: F401
+from tests.test_fleet import fleet_user
+
+KEYS = [i["key"] for i in tgsvc.PTI_ITEMS]
+CLEAN = {"defect": False, "severity": None, "description": "", "seen": "the part", "matches": True}
+FLAT = {"defect": True, "severity": "major", "description": "flat <left> steer",
+        "seen": "a flat tire", "matches": True}
+
+
+@pytest.fixture
+def posts(monkeypatch, tmp_path):
+    """Captured chat posts; media lives in tmp_path and Gemini is 'configured'."""
+    settings = Settings(media_dir=str(tmp_path), jwt_secret="test-secret",
+                        frontend_url="https://fleet.test/")
+    monkeypatch.setattr(tg, "get_settings", lambda: settings)
+    monkeypatch.setattr(gemini, "is_configured", lambda: True)
+    # Any call a test didn't stub behaves like an outage, never a network call.
+    monkeypatch.setattr(gemini, "analyze_photo", lambda *a, **kw: None)
+    monkeypatch.setattr(gemini, "analyze_video", lambda *a, **kw: None)
+    sent: list[tuple] = []
+    monkeypatch.setattr(tgsvc, "make_client", lambda: object())
+    monkeypatch.setattr(tgsvc, "post_result",
+                        lambda client, chat_id, text, url: sent.append((chat_id, text, url)))
+    return sent
+
+
+def _owner(client, db, email):
+    return fleet_user(client, db, email)[0]
+
+
+def _photo_pti(db, owner_id, tmp_path, overrides=None, **fields):
+    (tmp_path / "pti" / "x").mkdir(parents=True, exist_ok=True)
+    items = []
+    for it in tgsvc.PTI_ITEMS:
+        # The photo bytes carry the key so a stub can answer per part.
+        (tmp_path / "pti" / "x" / f"{it['key']}.jpg").write_bytes(it["key"].encode())
+        entry = {"key": it["key"], "label": it["label"], "status": "ok", "note": "",
+                 "photos": [f"/media/pti/x/{it['key']}.jpg"]}
+        entry.update((overrides or {}).get(it["key"], {}))
+        items.append(entry)
+    values = dict(owner_user_id=owner_id, unit_number="104", driver_name="Rick <R>",
+                  chat_id=909, inspection_type="pre", mode="photo", result="pass",
+                  defect_count=0, items=items)
+    values.update(fields)
+    pti = PreTripInspection(**values)
+    db.add(pti)
+    db.commit()
+    return pti
+
+
+def _video_pti(db, owner_id, tmp_path, **fields):
+    values = dict(owner_user_id=owner_id, unit_number="104", driver_name="Rick",
+                  chat_id=909, inspection_type="post", mode="video", result="pass",
+                  defect_count=0, items=[])
+    values.update(fields)
+    pti = PreTripInspection(**values)
+    db.add(pti)
+    db.commit()
+    vdir = tmp_path / "pti" / str(pti.id)
+    vdir.mkdir(parents=True)
+    (vdir / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42moovdata")
+    pti.video_path = f"/media/pti/{pti.id}/clip.mp4"
+    db.commit()
+    return pti
+
+
+def _reload(db, pti):
+    db.expire_all()
+    return db.get(PreTripInspection, pti.id)
+
+
+def _photo_reads(monkeypatch, by_key):
+    def fake(content, label, mime="image/jpeg"):
+        res = by_key.get(content.decode(), CLEAN)
+        return None if res is None else dict(res)
+    monkeypatch.setattr(gemini, "analyze_photo", fake)
+
+
+def test_finalize_posts_fail_with_gemini_defect(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin1@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, {"left_steer": FLAT})
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == 1
+    assert next(i for i in pti.items if i["key"] == "left_steer")["ai"] == FLAT
+    [(chat_id, text, url)] = posts
+    assert chat_id == 909
+    assert "❌" in text and "Left steer tire — flat &lt;left&gt; steer (major)" in text
+    assert "<b>Pre-trip inspection done</b> — Unit #104 · Rick &lt;R&gt;" in text
+    assert url == f"https://fleet.test/tg/report?id={pti.id}&k={tg.report_sig(pti.id)}"
+    # A Gemini finding stays a suggestion: no vehicle defect record.
+    assert db.execute(select(InspectionDefect)).first() is None
+
+
+def test_finalize_clean_inspection_passes(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin2@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, {})
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "pass" and pti.defect_count == 0
+    assert "✅ Passed the AI pre-trip check." in posts[0][1]
+
+
+def test_finalize_gemini_unconfigured_fallback(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin3@example.com")
+    pti = _photo_pti(db, u.id, tmp_path, {"front": {"status": "defect", "note": "bumper"}},
+                     result="fail", defect_count=1)
+    monkeypatch.setattr(gemini, "is_configured", lambda: False)
+    monkeypatch.setattr(gemini, "analyze_photo",
+                        lambda *a, **kw: pytest.fail("Gemini called while unconfigured"))
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == 1
+    text = posts[0][1]
+    assert "Front of truck — bumper" in text and "AI check unavailable" in text
+
+
+@pytest.mark.parametrize("mode", ["photo", "video"])
+def test_finalize_total_outage_does_not_mass_reshoot(client, db, tmp_path, posts, mode):
+    u = _owner(client, db, f"fin4{mode}@example.com")
+    make = _photo_pti if mode == "photo" else _video_pti
+    pti = make(db, u.id, tmp_path)  # every Gemini call returns None
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "pass" and pti.defect_count == 0
+    assert "AI check unavailable" in posts[0][1]
+    if mode == "video":
+        assert pti.items == []  # nobody reviewed the parts, so none are recorded
+
+
+def test_finalize_gemini_crash_still_posts(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin5@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+
+    def boom(*a, **kw):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(gemini, "analyze_photo", boom)
+
+    tg.finalize_pti(pti.id)
+
+    assert "AI check unavailable" in posts[0][1]
+
+
+def test_finalize_partial_photo_failure_reshoots_that_part(
+        client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin6@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, {"rear_trailer": None})
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == 1
+    assert "⚠️" in posts[0][1] and "• Rear of trailer" in posts[0][1]
+
+
+def test_finalize_video_runs_analysis_then_posts(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin7@example.com")
+    pti = _video_pti(db, u.id, tmp_path)
+    findings = {k: dict(CLEAN) for k in KEYS}
+    findings["left_steer"] = dict(FLAT)
+    del findings["front"]  # never confirmed -> reshoot
+    monkeypatch.setattr(gemini, "analyze_video", lambda *a, **kw: findings)
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert [i["key"] for i in pti.items] == KEYS
+    assert next(i for i in pti.items if i["key"] == "left_steer")["ai"] == FLAT
+    assert pti.result == "fail" and pti.defect_count == 2
+    text = posts[0][1]
+    assert "Left steer tire" in text and "Also couldn't verify:" in text
+    assert "<b>Post-trip inspection done</b>" in text
+
+
+def test_finalize_video_keeps_driver_flags(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin8@example.com")
+    flagged = {"key": "front", "label": "Front of truck", "status": "defect",
+               "note": "cracked bumper", "photos": []}
+    pti = _video_pti(db, u.id, tmp_path, items=[flagged], result="fail", defect_count=1)
+    monkeypatch.setattr(gemini, "analyze_video",
+                        lambda *a, **kw: {k: dict(CLEAN) for k in KEYS})
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    front = next(i for i in pti.items if i["key"] == "front")
+    assert front["status"] == "defect" and front["note"] == "cracked bumper"
+    assert pti.result == "fail" and pti.defect_count == 1
+    assert "cracked bumper" in posts[0][1]
+
+
+def test_finalize_found_issue_without_a_flagged_part_still_fails(
+        client, db, monkeypatch, tmp_path, posts):
+    """The driver answered "found an issue" overall but flagged no part."""
+    u = _owner(client, db, "fin9@example.com")
+    pti = _video_pti(db, u.id, tmp_path, result="fail", defect_count=0)
+    monkeypatch.setattr(gemini, "analyze_video",
+                        lambda *a, **kw: {k: dict(CLEAN) for k in KEYS})
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == 1
+    assert "❌" in posts[0][1] and "Driver report" in posts[0][1]
+
+
+def test_finalize_idempotent_single_post(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin10@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, {})
+
+    tg.finalize_pti(pti.id)
+    tg.finalize_pti(pti.id)
+
+    assert len(posts) == 1
+
+
+def test_finalize_failed_run_can_be_retried(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin11@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+
+    def boom(*a, **kw):
+        raise RuntimeError("db down")
+    with monkeypatch.context() as m:
+        m.setattr(tg, "pti_verdict", boom)
+        with pytest.raises(RuntimeError):
+            tg.finalize_pti(pti.id)
+
+    tg.finalize_pti(pti.id)
+
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize("reads", [{}, {"front": FLAT}, {"gauges": None}])
+def test_finalize_result_defect_count_consistent(
+        client, db, monkeypatch, tmp_path, posts, reads):
+    u = _owner(client, db, "fin12@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, reads)
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert (pti.result == "pass") == (pti.defect_count == 0)
+    assert pti.result == ("fail" if reads else "pass")
+
+
+def test_finalize_without_chat_persists_but_does_not_post(
+        client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin13@example.com")
+    pti = _photo_pti(db, u.id, tmp_path, chat_id=None)
+    _photo_reads(monkeypatch, {"front": FLAT})
+
+    tg.finalize_pti(pti.id)
+
+    assert _reload(db, pti).result == "fail" and posts == []
+
+
+def test_finalize_telegram_error_does_not_raise(client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "fin14@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+
+    def no_token():
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set.")
+    monkeypatch.setattr(tgsvc, "make_client", no_token)
+
+    tg.finalize_pti(pti.id)
+
+    assert posts == []
+
+
+@pytest.mark.parametrize("out,confirmed", [
+    ({}, False), ({"matches": None}, False), ({"matches": False}, False),
+    ({"matches": True}, True),
+])
+def test_normalize_matches_is_fail_closed(out, confirmed):
+    assert gemini._normalize(out)["matches"] is confirmed
