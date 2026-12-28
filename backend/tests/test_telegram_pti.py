@@ -2,6 +2,7 @@
 itself runs in the web app (see test_tg_webapp)."""
 import argparse
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -17,7 +18,7 @@ from app.models import (
     Vehicle,
 )
 from app.services import telegram as tg
-from sqlalchemy import select
+from sqlalchemy import select, text
 from tests.test_api import client  # noqa: F401
 from tests.test_fleet import add_vehicle, fleet_user
 
@@ -557,16 +558,18 @@ class TestExpireStalePending:
     def test_expire_flips_old_awaiting_video(self, client, db):
         u, _ = fleet_user(client, db, "exp1@example.com")
         pti = self._pti(db, u.id, timedelta(hours=3, minutes=1), mode="video")
+        db.expire_all()
         assert tg.expire_stale_pending(db, now=self.NOW) == 1
         db.refresh(pti)
         assert pti.result == "fail" and pti.defect_count == len(tg.PTI_ITEMS) > 0
 
     def test_expire_flips_stranded_pending(self, client, db):
         u, _ = fleet_user(client, db, "exp2@example.com")
-        photo = self._pti(db, u.id, timedelta(minutes=31))
+        photo = self._pti(db, u.id, timedelta(minutes=61))
         # The clip arrived but the review never finished: the short threshold.
-        clip = self._pti(db, u.id, timedelta(minutes=31), mode="video",
+        clip = self._pti(db, u.id, timedelta(minutes=61), mode="video",
                          video_path="/media/pti/x/clip.mp4")
+        db.expire_all()
         assert tg.expire_stale_pending(db, now=self.NOW) == 2
         db.refresh(photo); db.refresh(clip)
         assert photo.result == clip.result == "fail"
@@ -574,10 +577,11 @@ class TestExpireStalePending:
 
     def test_expire_leaves_fresh_and_terminal(self, client, db):
         u, _ = fleet_user(client, db, "exp3@example.com")
-        fresh = self._pti(db, u.id, timedelta(minutes=29))
+        fresh = self._pti(db, u.id, timedelta(minutes=59))
         passed = self._pti(db, u.id, timedelta(days=2), result="pass")
         failed = self._pti(db, u.id, timedelta(days=2), result="fail", defect_count=2)
         self._pti(db, u.id, timedelta(days=2))  # the only stale one
+        db.expire_all()
         assert tg.expire_stale_pending(db, now=self.NOW) == 1
         for row in (fresh, passed, failed):
             db.refresh(row)
@@ -588,13 +592,44 @@ class TestExpireStalePending:
     def test_expire_gives_awaiting_video_the_longer_threshold(self, client, db):
         u, _ = fleet_user(client, db, "exp4@example.com")
         pti = self._pti(db, u.id, timedelta(hours=2), mode="video")
+        db.expire_all()
         assert tg.expire_stale_pending(db, now=self.NOW) == 0
         db.refresh(pti)
         assert pti.result == "pending"
 
+    def test_expire_keeps_a_verdict_committed_while_it_runs(self, client, db):
+        u, _ = fleet_user(client, db, "exp6@example.com")
+        pti = self._pti(db, u.id, timedelta(days=2))
+        swept = []
+
+        def sweep():
+            with SessionLocal() as s:
+                swept.append(tg.expire_stale_pending(s, now=self.NOW))
+
+        worker = threading.Thread(target=sweep, daemon=True)
+        with SessionLocal() as writer:  # finalize, mid-commit: row locked, not yet visible
+            row = writer.get(PreTripInspection, pti.id)
+            row.result = "pass"
+            writer.flush()
+            worker.start()
+            waiting = text("SELECT count(*) FROM pg_stat_activity WHERE "
+                           "datname = current_database() AND wait_event_type = 'Lock'")
+            deadline = time.monotonic() + 10
+            with SessionLocal() as watcher:
+                while not watcher.execute(waiting).scalar():
+                    assert time.monotonic() < deadline, "sweep never reached the lock"
+                    watcher.rollback()  # pg_stat_activity is cached per transaction
+                    time.sleep(0.05)
+            writer.commit()
+        worker.join(10)
+        assert swept == [0]
+        db.refresh(pti)
+        assert (pti.result, pti.defect_count) == ("pass", 0)
+
     def test_expire_defaults_to_the_current_time(self, client, db):
         u, _ = fleet_user(client, db, "exp5@example.com")
         self._pti(db, u.id, timedelta(0))  # NOW is long past by the real clock
+        db.expire_all()
         assert tg.expire_stale_pending(db) == 1
 
     def test_bot_sweeps_before_first_poll_and_survives_a_sweep_error(

@@ -1,9 +1,13 @@
 """finalize_pti: Gemini review -> gated verdict -> one chat post."""
+import threading
+from datetime import timedelta
+
 import pytest
 from sqlalchemy.exc import DataError
 from app.api import tg
 from app.config import Settings
-from app.models import InspectionDefect, PreTripInspection
+from app.db import SessionLocal
+from app.models import InspectionDefect, PreTripInspection, utcnow
 from app.services import gemini
 from app.services import telegram as tgsvc
 from app.services.pti import Verdict
@@ -57,7 +61,7 @@ def _photo_pti(db, owner_id, tmp_path, overrides=None, **fields):
         entry.update((overrides or {}).get(it["key"], {}))
         items.append(entry)
     values = dict(owner_user_id=owner_id, unit_number="104", driver_name="Rick <R>",
-                  chat_id=909, inspection_type="pre", mode="photo", result="pass",
+                  chat_id=909, inspection_type="pre", mode="photo", result="pending",
                   defect_count=0, items=items)
     values.update(fields)
     pti = PreTripInspection(**values)
@@ -68,7 +72,7 @@ def _photo_pti(db, owner_id, tmp_path, overrides=None, **fields):
 
 def _video_pti(db, owner_id, tmp_path, **fields):
     values = dict(owner_user_id=owner_id, unit_number="104", driver_name="Rick",
-                  chat_id=909, inspection_type="post", mode="video", result="pass",
+                  chat_id=909, inspection_type="post", mode="video", result="pending",
                   defect_count=0, items=[])
     values.update(fields)
     pti = PreTripInspection(**values)
@@ -127,8 +131,7 @@ def test_finalize_clean_inspection_passes(client, db, monkeypatch, tmp_path, pos
 
 def test_finalize_gemini_unconfigured_fallback(client, db, monkeypatch, tmp_path, posts):
     u = _owner(client, db, "fin3@example.com")
-    pti = _photo_pti(db, u.id, tmp_path, {"front": {"status": "defect", "note": "bumper"}},
-                     result="fail", defect_count=1)
+    pti = _photo_pti(db, u.id, tmp_path, {"front": {"status": "defect", "note": "bumper"}})
     monkeypatch.setattr(gemini, "is_configured", lambda: False)
     monkeypatch.setattr(gemini, "analyze_photo",
                         lambda *a, **kw: pytest.fail("Gemini called while unconfigured"))
@@ -256,7 +259,7 @@ def test_finalize_video_keeps_driver_flags(client, db, monkeypatch, tmp_path, po
     u = _owner(client, db, "fin8@example.com")
     flagged = {"key": "front", "label": "Front of truck", "status": "defect",
                "note": "cracked bumper", "photos": []}
-    pti = _video_pti(db, u.id, tmp_path, items=[flagged], result="fail", defect_count=1)
+    pti = _video_pti(db, u.id, tmp_path, items=[flagged])
     monkeypatch.setattr(gemini, "analyze_video",
                         lambda *a, **kw: {k: dict(CLEAN) for k in KEYS})
 
@@ -499,7 +502,7 @@ def test_finalize_caps_long_message_on_a_line_boundary(
     u = _owner(client, db, "cap1@example.com")
     note = "<cracked> & leaking 🔧 " * 22  # ~500 chars, grows when escaped
     flagged = {k: {"status": "defect", "note": note[:500]} for k in KEYS}
-    pti = _photo_pti(db, u.id, tmp_path, flagged, result="fail", defect_count=10)
+    pti = _photo_pti(db, u.id, tmp_path, flagged)
     monkeypatch.setattr(gemini, "is_configured", lambda: ai_on)
     _photo_reads(monkeypatch, {})
 
@@ -518,3 +521,26 @@ def test_finalize_caps_long_message_on_a_line_boundary(
     assert "not an official DOT inspection" in text.replace("Not an", "not an")
     assert "<b>Pre-trip inspection done</b> — Unit #104" in text
     assert text.count("<i>") == text.count("</i>") == 1
+
+
+def test_finalize_never_overwrites_an_expiry_with_a_pass(
+        client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "finrace@example.com")
+    pti = _photo_pti(db, u.id, tmp_path, performed_at=utcnow() - timedelta(minutes=61))
+    lock, swept = threading.Lock(), []
+
+    def slow_clean_read(content, label, mime="image/jpeg"):
+        with lock:  # the sweep lands while the review is still running
+            if not swept:
+                with SessionLocal() as other:
+                    swept.append(tgsvc.expire_stale_pending(other))
+        return dict(CLEAN)
+
+    monkeypatch.setattr(gemini, "analyze_photo", slow_clean_read)
+
+    tg.finalize_pti(pti.id)
+
+    assert swept == [1]
+    pti = _reload(db, pti)
+    assert (pti.result, pti.defect_count) == ("fail", len(tgsvc.PTI_ITEMS))
+    assert posts == []  # expiry is silent; no late "pass" either

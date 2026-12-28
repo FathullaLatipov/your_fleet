@@ -360,6 +360,14 @@ def finalize_pti(pti_id) -> None:
                 except Exception as e:  # never leave the driver without a verdict
                     log.error("PTI AI review failed for %s: %s", key, type(e).__name__)
             v = _verdict(pti, ai_ran)
+            # The sweep may have expired this row during the review. Lock it and
+            # settle it only while it is still pending (no db.refresh: that would
+            # drop the AI findings held on `pti`).
+            current = db.scalar(select(PreTripInspection.result)
+                                .where(PreTripInspection.id == key).with_for_update())
+            if current != "pending":
+                db.rollback()
+                return  # expiry is silent: nothing to post either
             pti.result, pti.defect_count = v.result, v.defect_count
             db.commit()
         except Exception:

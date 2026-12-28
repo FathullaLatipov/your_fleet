@@ -25,7 +25,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 import httpx
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
@@ -245,14 +245,19 @@ def expire_stale_pending(db: Session, now: datetime | None = None) -> int:
     now = now or utcnow()
     ttl = timedelta(hours=get_settings().pti_pending_ttl_hours)
     stuck = timedelta(minutes=get_settings().pti_pending_stuck_minutes)
-    rows = db.execute(select(PreTripInspection).where(
-        PreTripInspection.result == "pending")).scalars().all()
+    mode, clip = PreTripInspection.mode, PreTripInspection.video_path
     expired = 0
-    for pti in rows:
-        awaiting_clip = pti.mode == "video" and pti.video_path is None
-        if now - pti.performed_at > (ttl if awaiting_clip else stuck):
-            pti.result, pti.defect_count = "fail", len(PTI_ITEMS)
-            expired += 1
+    # Conditional UPDATEs, not load-and-mutate: Postgres re-checks "pending" under
+    # the row lock, so a verdict finalize_pti commits meanwhile is never replaced.
+    for which, cutoff in (((mode == "video") & clip.is_(None), now - ttl),
+                          ((mode != "video") | clip.is_not(None), now - stuck)):
+        expired += db.execute(
+            update(PreTripInspection)
+            .where(PreTripInspection.result == "pending", which,
+                   PreTripInspection.performed_at < cutoff)
+            .values(result="fail", defect_count=len(PTI_ITEMS))
+            .execution_options(synchronize_session=False)
+        ).rowcount
     db.commit()
     return expired
 
