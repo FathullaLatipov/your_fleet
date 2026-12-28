@@ -299,6 +299,8 @@ class PhoneCall:
         turn = self.speaking_turn
         if turn is None:
             return
+        if self.clocks[turn].extra.get("ends_call"):
+            return  # never cut the agent's goodbye: the hang-up follows its mark
         self.speaking_turn = None
         self._dropped_turn = turn
         self._cut_off = True
@@ -354,6 +356,15 @@ class PhoneCall:
                 self.ended = "voicemail"
                 await self._end()
                 continue
+            ending = self.clocks.get(self.turn)
+            if self.busy and ending is not None and ending.extra.get("ends_call"):
+                # The agent's goodbye is on its way or playing. "Goodbye." over it must
+                # not start a new turn, or the hang-up after the goodbye never comes
+                # (test call 4, 2026-12-24: three more rounds of goodbyes).
+                self.transcript.append(
+                    {"who": "caller", "text": final.text, "ignored": True, "over_goodbye": True}
+                )
+                continue
             over_agent = self.busy and self.speaking_turn is not None
             if self._background(final, over_agent):
                 # Someone near the caller, not the caller: not answered. If it already
@@ -376,10 +387,15 @@ class PhoneCall:
             was_busy, self.busy = self.busy, True
             final = await self._rest_of(final)
             early = self._caller_turns() < 2 and words(final.text)
-            if self.turn and not self._cut_off and stray(final.text) and not early:
+            noise = not words(final.text) or getattr(
+                self._stt, "hears_greetings_in_noise", False
+            )
+            if self.turn and not self._cut_off and stray(final.text) and not early and noise:
                 # A greeting out of nowhere mid-call is VoiceLab hearing noise. Early on
                 # it is the caller answering a greeting they half heard: the model
                 # greets back (system prompt) instead of the caller hearing nothing.
+                # Other STTs don't invent one: "Hello?" after a shop's "Please hold" is
+                # the person who picked up (2026-12-26: ignored twice, they hung up).
                 self.transcript.append({"who": "caller", "text": final.text, "ignored": True})
                 self.busy = was_busy
                 continue

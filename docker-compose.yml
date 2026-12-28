@@ -164,7 +164,8 @@ services:
       ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
       ELEVENLABS_VOICE_ID: ${ELEVENLABS_VOICE_ID:-}
       ELEVENLABS_MODEL: ${ELEVENLABS_MODEL:-eleven_v4_turbo}
-      PHONE_MAX_CALL_S: ${PHONE_MAX_CALL_S:-180}
+      # The agent hangs up at this limit. A full shop quote took 4.5 min (2026-12-24).
+      PHONE_MAX_CALL_S: ${PHONE_MAX_CALL_S:-420}
     volumes:
       - yourfleet_voice_recordings:/data/recordings
     networks:

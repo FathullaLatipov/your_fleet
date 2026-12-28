@@ -146,8 +146,11 @@ def create_app(
         phone: PhoneCall | None = None
 
         recorder: Recorder | None = None
+        hung_up = False
 
         async def send(event: dict) -> None:
+            if hung_up:
+                return  # the call is over; the closed stream takes no more frames
             if recorder is not None and event.get("event") == "media":
                 try:
                     recorder.feed_outbound(base64.b64decode(event["media"]["payload"]))
@@ -155,10 +158,29 @@ def create_app(
                     log.warning("recording tap failed call_id=%s", call_id)
             await ws.send_text(json.dumps(event))
 
+        async def hang_up() -> None:
+            """The agent ends the call (voicemail, goodbye, time limit). The edge drops the
+            SIP call when this stream closes (edge/src/bridge.ts). Without it the line
+            stayed up until the edge's 10-minute timer (voicemails on 2026-12-26)."""
+            nonlocal hung_up
+            if hung_up:
+                return
+            hung_up = True
+            try:
+                await ws.close(code=1000)
+            except Exception:  # already closed by the edge
+                pass
+
         claimed = False
         try:
-            while True:
-                msg = json.loads(await ws.receive_text())
+            while not hung_up:
+                try:
+                    raw = await ws.receive_text()
+                except (WebSocketDisconnect, RuntimeError):
+                    if hung_up:  # our own close, not a dropped edge
+                        break
+                    raise
+                msg = json.loads(raw)
                 if msg.get("event") == "start" and not claimed:
                     # Authorize the stream: a known in-flight job, claimed atomically so a
                     # second concurrent /stream for the same call cannot run a session too.
@@ -171,7 +193,7 @@ def create_app(
                     phone = call_factory(
                         call_settings(settings, job.lang),
                         send,
-                        hang_up=None,
+                        hang_up=hang_up,
                         brain=build_shop_brain(settings, job.context),
                         recording_notice=True,
                         greeting=opening_line(job.context.get("carrier_name")),

@@ -225,6 +225,79 @@ async def test_the_phone_stt_waits_longer_for_the_end_of_a_turn(phone):
     assert FakeStream.instances[-1].silence_ms == phone.phone_silence_ms
 
 
+class QueueStream(PausingStream):
+    """The shop's phone system speaks first, then a person picks up (Saturday 22:03)."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        for at, text in (
+            (16000, "This call is being recorded."),
+            (32000, "Please hold while I try to connect you."),
+            (48000, "Hello?"),
+        ):
+            if before < at <= self.pushed:
+                self.on_final(Final(text, 0.1, 0.9))
+
+
+async def test_a_person_saying_hello_after_the_phone_system_is_answered(phone):
+    # The mid-call greeting filter is for VoiceLab, which hears greetings in noise. With
+    # this STT a "Hello?" after two phone-system lines was a person, who got silence
+    # twice and hung up.
+    phone.phone_filler_ms = 0
+    brain = HeardBrain()
+    async with DirectCall(phone, brain=brain, stt=QueueStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        for turn in (1, 2, 3):
+            await call.audio(silence_ulaw(0.5))
+            assert (await call.until("mark"))[-1]["mark"]["name"] == f"turn-{turn}"
+            await call.mark(f"turn-{turn}")
+        await call.stop()
+    assert brain.heard[-1] == "Hello?"
+
+
+class GoodbyeStream(PausingStream):
+    """Three answers, then the shop says "Goodbye." over the agent's own goodbye."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        for at, text in (
+            (16000, "Hi, Joe's Truck Repair."),
+            (32000, "About 400 dollars."),
+            (48000, "Tomorrow at nine."),
+            (64000, "Goodbye."),
+        ):
+            if before < at <= self.pushed:
+                self.on_final(Final(text, 0.1, 0.9))
+
+
+async def test_the_agent_hangs_up_after_its_goodbye_even_if_the_shop_says_bye_over_it(phone):
+    # Test call 4 (2026-12-24): the shop's "Goodbye." started a new turn, so the agent's
+    # hang-up after its goodbye never came and they said goodbye three more times.
+    from voice_service.brain import Action
+
+    phone.phone_filler_ms = 0
+    brain = HeardBrain([Action("end_call", {"reason": "done"})])
+    async with DirectCall(phone, brain=brain, stt=GoodbyeStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        for turn in (1, 2, 3):
+            await call.audio(silence_ulaw(0.5))
+            assert (await call.until("mark"))[-1]["mark"]["name"] == f"turn-{turn}"
+            if turn < 3:
+                await call.mark(f"turn-{turn}")
+        await call.audio(silence_ulaw(0.5))  # "Goodbye." while the goodbye plays
+        await asyncio.sleep(0.1)
+        assert not call.hung_up  # the agent's goodbye is still playing
+        await call.mark("turn-3")  # ...and now it has been heard
+        row = await call.stop()
+    assert call.hung_up == [True]
+    assert len(brain.heard) == 3  # the shop's "Goodbye." got no reply of its own
+    assert row["barge_ins"] == 0
+
+
 async def test_wanting_a_manager_does_not_hang_up(phone):
     from voice_service.brain import Action
 

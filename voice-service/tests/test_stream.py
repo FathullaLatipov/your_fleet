@@ -336,6 +336,44 @@ def test_voicemail_is_reported_as_no_answer(monkeypatch):
     assert "breakdown" not in sent[0] and "total_cents" not in sent[0]
 
 
+def test_the_agent_hangs_up_a_voicemail_by_closing_the_stream(monkeypatch):
+    # Saturday 2026-12-26: two calls reached a voicemail and the agent "ended" them, but
+    # the session had no way to hang up: the line stayed up until the edge's 10-minute
+    # timer, and a dial meanwhile got 409 (that call never came). Closing the stream is
+    # how the edge is told to drop the call (edge/src/bridge.ts).
+    sent = []
+
+    async def fake_post(url, token, body):
+        sent.append(body)
+
+    monkeypatch.setattr(callback, "post_result", fake_post)
+    seen = {}
+
+    def factory(cs, send, **kw):
+        kw.pop("brain", None)
+        seen["hang_up"] = hang_up = kw.pop("hang_up", None)
+        return PhoneCall(
+            cs, send, hang_up, stt_factory=VoicemailStream, tts_factory=FakeTTS,
+            brain=QuoteBrain(), **kw,
+        )
+
+    app = create_app(make_settings(), start_worker=False, call_factory=factory)
+    add_job(app.state.store)
+    client = TestClient(app)
+    with connect(client) as ws:
+        ws.send_text(json.dumps(start_event()))
+        until(ws, "mark")
+        assert callable(seen.get("hang_up"))  # the session can end the call at all
+        ws.send_text(json.dumps({"event": "mark", "mark": {"name": "turn-0"}}))
+        ws.send_text(json.dumps(media(silence_ulaw(0.5))))  # the machine speaks
+        with pytest.raises(WebSocketDisconnect) as closed:
+            while True:
+                ws.receive_text()
+        assert closed.value.code == 1000
+    assert len(sent) == 1
+    assert sent[0]["outcome"] == "no_answer"
+
+
 def test_context_without_carrier_name_still_runs_and_posts_one_result(monkeypatch):
     sent = []
 

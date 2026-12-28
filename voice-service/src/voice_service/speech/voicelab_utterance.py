@@ -47,6 +47,10 @@ PERMANENT = ("insufficient_credits", "invalid_api_key", "unauthorized", "402", "
 
 
 class VoiceLabUtteranceSTT:
+    # VoiceLab hears "Assalomu alaykum" in line noise, so a greeting out of nowhere
+    # mid-call is ignored for it (phone_live). Other STTs: it is a person checking the line.
+    hears_greetings_in_noise = True
+
     def __init__(
         self,
         settings,
