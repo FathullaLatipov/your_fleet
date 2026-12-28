@@ -143,6 +143,9 @@ class PhoneCall:
         self._cut_off = False  # the caller stopped the agent mid-reply; the model is told
         self._idle = True  # the thinker is waiting for words, not answering any
         self._partial = ""  # caller words heard since the last final
+        # Caller words that never reached the model (STT lost them, taken for the room,
+        # only asked to be repeated, the model failed): cleared by its next answer.
+        self._unanswered = False
         # The call ended with caller words not yet answered (maybe a refusal to be
         # recorded): the recording is not kept (app._should_keep_recording).
         self.unheard = False
@@ -246,6 +249,7 @@ class PhoneCall:
         say it again rather than leave them in silence. Azure reports other things
         here (cancellations), which are only logged."""
         await self._log_error("stt", message)
+        self._unanswered = True  # whatever was said meanwhile may be gone
         if not message.startswith("VoiceLab STT") or self.busy:
             return
         self.busy = True
@@ -374,6 +378,8 @@ class PhoneCall:
                 self.transcript.append(
                     {"who": "caller", "text": final.text, "ignored": True, "background": True}
                 )
+                if words(final.text) and not closing(final.text):
+                    self._unanswered = True
                 if self._cut_off and not over_agent:
                     await self._resume()
                 continue
@@ -429,6 +435,7 @@ class PhoneCall:
                 clock.extra["wait_ms"] = round((now - arrived) * 1000)
             self.transcript.append({"who": "caller", "text": final.text})
             if unclear(final.text, self.language):
+                self._unanswered = True  # until they say it again and are answered
                 clock.first_text = time.monotonic()
                 again = repeat_line(self.language, self.repeats)
                 self.transcript.append({"who": "agent", "text": again})
@@ -452,6 +459,7 @@ class PhoneCall:
                         on_first_text=first_text,
                     )
                 except Exception as e:  # never go silent on the caller
+                    self._unanswered = True
                     self.error = f"Claude: {e}"[:300]
                     await self._log_error("llm", str(e))
                     bye = line_for(TECH_GOODBYE, self.language)
@@ -460,6 +468,7 @@ class PhoneCall:
                     clock.extra["ends_call"] = True
                     await self._speech.put((turn, END))
                     continue
+                self._unanswered = False
                 said = {"who": "agent", "text": result.text}
                 if clock.extra.get("interrupted"):
                     said["interrupted"] = True
@@ -600,13 +609,14 @@ class PhoneCall:
     # -- shutdown ------------------------------------------------------------------------
 
     def _words_unanswered(self) -> bool:
-        """At the end of the call: caller words the model has not finished answering (a
-        reply in flight, finals queued, or words heard but not yet transcribed). Their
-        answer, maybe a "declined", will never come. Goodbyes don't count."""
+        """At the end of the call: caller words the model has not answered (a reply in
+        flight, finals queued, words heard but not yet transcribed, or words that never
+        reached it). Their answer, maybe a "declined", will never come. Goodbyes don't
+        count."""
         pending = [self._partial] if self._partial else []
         while not self._finals.empty():
             pending.append(self._finals.get_nowait().text)
-        return not self._idle or any(
+        return self._unanswered or not self._idle or any(
             text == STILL_TALKING or (words(text) and not closing(text)) for text in pending
         )
 

@@ -376,6 +376,88 @@ async def test_words_not_yet_transcribed_when_the_call_ends_are_flagged(phone):
     assert row["unheard"] is True
 
 
+class FailingBrain(HeardBrain):
+    async def reply(self, text, on_sentence, on_first_text):
+        self.heard.append(text)
+        raise RuntimeError("overloaded")
+
+
+class RepeatLoopStream(FakeStream):
+    """A refusal that reads like an STT repeat loop, so the agent asks to repeat it."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        if before < 16000 <= self.pushed:
+            self.on_final(Final("Don't record. Don't record. Don't record.", 0.1, 0.9))
+
+
+class QuietStream(FakeStream):
+    """Words at a quarter of the caller's level: taken for someone beside them."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        if before < 16000 <= self.pushed:
+            self.on_final(Final("Please don't record me", 0.1, 0.9, level=0.25))
+
+
+class DeafStream(FakeStream):
+    """The STT loses the caller's words, then (on the second push) hears again."""
+
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        if before < 8000 <= self.pushed:
+            self.on_error("STT: connection closed")
+        if before < 24000 <= self.pushed:
+            self.on_final(Final("About 400 dollars.", 0.6, 0.9))
+
+
+async def _ends_after_one_utterance(phone, brain, stt, seconds=0.5):
+    phone.phone_filler_ms = 0
+    async with DirectCall(phone, brain=brain, stt=stt) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(seconds))
+        await asyncio.sleep(0.1)
+        return await call.stop()
+
+
+async def test_words_the_model_failed_to_answer_are_unheard(phone):
+    row = await _ends_after_one_utterance(phone, FailingBrain(), FakeStream, 1.0)
+    assert row["error"] and row["unheard"] is True
+
+
+async def test_words_only_asked_to_be_repeated_are_unheard(phone):
+    brain = HeardBrain()
+    row = await _ends_after_one_utterance(phone, brain, RepeatLoopStream)
+    assert brain.heard == [] and row["unheard"] is True
+
+
+async def test_words_taken_for_the_room_are_unheard(phone):
+    brain = HeardBrain()
+    row = await _ends_after_one_utterance(phone, brain, QuietStream)
+    assert brain.heard == [] and row["unheard"] is True
+
+
+async def test_lost_stt_words_are_unheard_until_the_shop_is_answered_again(phone):
+    brain = HeardBrain()
+    row = await _ends_after_one_utterance(phone, brain, DeafStream, 0.25)
+    assert row["unheard"] is True
+    FakeStream.instances = []
+    brain = HeardBrain()
+    phone.phone_filler_ms = 0
+    async with DirectCall(phone, brain=brain, stt=DeafStream) as call:
+        await call.start()
+        await call.until("mark")
+        await call.mark("turn-0")
+        await call.audio(silence_ulaw(0.25))  # words lost
+        await call.audio(silence_ulaw(0.5))  # heard again, and answered
+        assert (await call.until("mark"))[-1]["mark"]["name"] == "turn-1"
+        await call.mark("turn-1")
+        row = await call.stop()
+    assert brain.heard == ["About 400 dollars."] and row["unheard"] is False
+
+
 async def test_an_answered_call_has_nothing_unheard(phone):
     phone.phone_filler_ms = 0
     async with DirectCall(phone, brain=HeardBrain(), stt=FakeStream) as call:
