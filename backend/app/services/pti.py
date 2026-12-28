@@ -16,8 +16,20 @@ class Verdict:
     ai_ran: bool
 
 
-def pti_verdict(items: list[dict], mode: str, ai_ran: bool) -> Verdict:
-    """Fail on any driver flag or AI defect (any severity) or unverified part."""
+def pti_verdict(
+    items: list[dict],
+    mode: str,
+    ai_ran: bool,
+    required_items: list[dict] | None = None,
+) -> Verdict:
+    """Fail closed: a part passes only if nothing flags it and it is confirmed.
+
+    ``required_items`` ({"key", "label"}) are the parts the inspection must
+    cover; any of them absent from ``items`` counts as unverified.
+    """
+    if mode not in ("photo", "video"):
+        raise ValueError(f"unknown PTI mode: {mode!r}")
+
     failing: list[dict] = []
     uncaptured: list[str] = []
     for item in items:
@@ -34,13 +46,18 @@ def pti_verdict(items: list[dict], mode: str, ai_ran: bool) -> Verdict:
                 "reason": note or seen_by_ai.get("description") or "",
                 "severity": seen_by_ai.get("severity") or "major",
             })
-        elif mode == "photo":
-            if item.get("status") == "skipped" or not item.get("photos"):
-                uncaptured.append(item["label"])
-        elif mode == "video":
+        elif (
+            item.get("status") == "skipped"
+            or (mode == "photo" and not item.get("photos"))
             # Without an AI run there is only the driver's checklist to go on.
-            if ai_ran and ai.get("matches") is False:
-                uncaptured.append(item["label"])
+            or (ai_ran and ai.get("matches") is not True)
+        ):
+            uncaptured.append(item["label"])
+
+    present = {item.get("key") for item in items}
+    uncaptured += [r["label"] for r in required_items or [] if r["key"] not in present]
+    if not items and not uncaptured:
+        uncaptured.append("All inspection parts")
 
     defect_count = len(failing) + len(uncaptured)
     return Verdict(
@@ -74,12 +91,14 @@ def verdict_body(v: Verdict) -> str:
             "⚠️ Couldn't verify these parts — please redo the inspection and capture:",
             *unverified,
         ]
-    else:
+    elif v.ai_ran:
         lines = [
             "✅ Passed the AI pre-trip check.",
             "<i>Advisory AI review — not an official DOT inspection.</i>",
         ]
+    else:
+        lines = ["✅ Inspection submitted — no issues on the driver's checklist."]
 
     if not v.ai_ran:
-        lines.append("(AI check unavailable — verdict from the driver's checklist only.)")
+        lines.append("(AI check unavailable — reviewed from the driver's checklist only.)")
     return "\n".join(lines)

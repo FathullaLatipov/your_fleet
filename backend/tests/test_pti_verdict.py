@@ -1,11 +1,16 @@
 """Pure PTI verdict core: pass/fail rules and the chat status block."""
+import pytest
+
 from app.services.pti import Verdict, pti_verdict, verdict_body
 
 ADVISORY = "Advisory AI review — not an official DOT inspection."
-UNAVAILABLE = "(AI check unavailable — verdict from the driver's checklist only.)"
+UNAVAILABLE = "(AI check unavailable — reviewed from the driver's checklist only.)"
 
 
-def _item(label, status="ok", note="", photos=("p1.jpg",), ai=None):
+_CLEAN = object()  # default: the AI confirmed the part and saw nothing wrong
+
+
+def _item(label, status="ok", note="", photos=("p1.jpg",), ai=_CLEAN):
     item = {
         "key": label.lower().replace(" ", "_"),
         "label": label,
@@ -14,7 +19,7 @@ def _item(label, status="ok", note="", photos=("p1.jpg",), ai=None):
         "photos": list(photos),
     }
     if ai is not None:
-        item["ai"] = ai
+        item["ai"] = _ai() if ai is _CLEAN else ai
     return item
 
 
@@ -82,7 +87,7 @@ def test_photo_skipped_or_no_photo_is_uncaptured():
 
 
 def test_ai_not_run_video_not_marked_uncaptured():
-    items = [_item("Tires", photos=()), _item("Lights", photos=())]
+    items = [_item("Tires", photos=(), ai=None), _item("Lights", photos=(), ai=None)]
     v = pti_verdict(items, "video", ai_ran=False)
     assert v.result == "pass"
     assert v.uncaptured == []
@@ -134,4 +139,67 @@ def test_verdict_body_reshoot_and_pass_and_unavailable():
     assert passed == f"✅ Passed the AI pre-trip check.\n<i>{ADVISORY}</i>"
 
     no_ai = verdict_body(Verdict("pass", [], [], 0, ai_ran=False))
-    assert UNAVAILABLE in no_ai
+    assert no_ai == (
+        "✅ Inspection submitted — no issues on the driver's checklist.\n"
+        f"{UNAVAILABLE}"
+    )
+    assert "Passed the AI pre-trip check" not in no_ai
+    assert ADVISORY not in no_ai
+
+
+REQUIRED = [{"key": "tires", "label": "Tires"}, {"key": "lights", "label": "Lights"}]
+
+
+@pytest.mark.parametrize("mode", ["photo", "video"])
+@pytest.mark.parametrize(
+    "ai",
+    [None, {"defect": False}, _ai(matches=False), _ai(matches=None)],
+    ids=["no-read", "no-matches-field", "matches-false", "matches-none"],
+)
+def test_part_the_ai_did_not_confirm_is_uncaptured(mode, ai):
+    v = pti_verdict([_item("Tires", ai=ai)], mode, ai_ran=True)
+    assert v.result == "fail"
+    assert v.uncaptured == ["Tires"]
+    assert v.defect_count == 1
+
+
+def test_video_skipped_is_uncaptured():
+    for ai_ran in (True, False):
+        v = pti_verdict([_item("Tires", status="skipped")], "video", ai_ran=ai_ran)
+        assert v.result == "fail"
+        assert v.uncaptured == ["Tires"]
+
+
+def test_required_part_absent_from_items_is_uncaptured():
+    v = pti_verdict([_item("Tires")], "photo", ai_ran=True, required_items=REQUIRED)
+    assert v.result == "fail"
+    assert v.uncaptured == ["Lights"]
+    assert v.defect_count == 1
+
+
+def test_required_parts_all_present_pass_and_are_not_double_counted():
+    ok = [_item("Tires"), _item("Lights")]
+    assert pti_verdict(ok, "photo", True, required_items=REQUIRED).result == "pass"
+
+    bad = [_item("Tires", status="defect"), _item("Lights", status="skipped")]
+    v = pti_verdict(bad, "photo", True, required_items=REQUIRED)
+    assert v.uncaptured == ["Lights"]
+    assert v.defect_count == 2
+
+
+def test_empty_inspection_never_passes():
+    for ai_ran in (True, False):
+        v = pti_verdict([], "video", ai_ran=ai_ran)
+        assert v.result == "fail"
+        assert v.uncaptured == ["All inspection parts"]
+        assert v.defect_count == 1
+
+        listed = pti_verdict([], "photo", ai_ran=ai_ran, required_items=REQUIRED)
+        assert listed.result == "fail"
+        assert listed.uncaptured == ["Tires", "Lights"]
+        assert listed.defect_count == 2
+
+
+def test_unknown_mode_raises():
+    with pytest.raises(ValueError):
+        pti_verdict([_item("Tires")], "audio", ai_ran=True)
