@@ -189,7 +189,12 @@ def cmd_telegram_bot(args: argparse.Namespace) -> int:
     import time
     from datetime import datetime, timezone
 
-    from app.services.telegram import TelegramClient, handle_update, mini_app_url
+    from app.services.telegram import (
+        TelegramClient,
+        expire_stale_pending,
+        handle_update,
+        mini_app_url,
+    )
 
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     menu_set = False
@@ -202,12 +207,22 @@ def cmd_telegram_bot(args: argparse.Namespace) -> int:
     states: dict = {}
     offset: int | None = None
     client = None
+    last_sweep: float | None = None  # monotonic; None = sweep on the first pass
     while True:
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         if not token:
             print(f"[{stamp}] telegram-bot idle: TELEGRAM_BOT_TOKEN is not set", flush=True)
             time.sleep(max(args.idle_interval, 5))
             continue
+        if last_sweep is None or time.monotonic() - last_sweep >= 600:
+            try:
+                with SessionLocal() as db:
+                    expired = expire_stale_pending(db)
+                if expired:
+                    print(f"[{stamp}] telegram-bot expired {expired} stale pending PTI(s)", flush=True)
+            except Exception as e:  # noqa: BLE001 - a failed sweep mustn't stop polling
+                print(f"[{stamp}] pti sweep failed: {type(e).__name__}: {_safe(e)}", flush=True)
+            last_sweep = time.monotonic()
         try:
             client = client or TelegramClient(token)
             if not menu_set:

@@ -1,9 +1,12 @@
 """Telegram bot: linking drivers and launching the Mini App. The inspection
 itself runs in the web app (see test_tg_webapp)."""
+import argparse
 import threading
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from app import cli
 from app.db import SessionLocal
 from app.models import (
     DriverLinkCode,
@@ -537,3 +540,92 @@ class TestShopCallTelegram:
         tg.handle_update(db, states, _cb(2, 8005, "req:move:yes"), fc)
         tg.handle_update(db, states, _msg(3, 8005, "Reno, NV"), fc)
         assert not any(d.startswith("wo:getquotes:") for _, d in fc.buttons)
+
+
+class TestExpireStalePending:
+    NOW = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    def _pti(self, db, owner_id, age, mode="photo", result="pending",
+             video_path=None, defect_count=0):
+        pti = PreTripInspection(owner_user_id=owner_id, unit_number="104", driver_name="Rick",
+                                inspection_type="pre", mode=mode, result=result,
+                                video_path=video_path, defect_count=defect_count, items=[],
+                                performed_at=self.NOW - age)
+        db.add(pti); db.commit()
+        return pti
+
+    def test_expire_flips_old_awaiting_video(self, client, db):
+        u, _ = fleet_user(client, db, "exp1@example.com")
+        pti = self._pti(db, u.id, timedelta(hours=3, minutes=1), mode="video")
+        assert tg.expire_stale_pending(db, now=self.NOW) == 1
+        db.refresh(pti)
+        assert pti.result == "fail" and pti.defect_count == len(tg.PTI_ITEMS) > 0
+
+    def test_expire_flips_stranded_pending(self, client, db):
+        u, _ = fleet_user(client, db, "exp2@example.com")
+        photo = self._pti(db, u.id, timedelta(minutes=31))
+        # The clip arrived but the review never finished: the short threshold.
+        clip = self._pti(db, u.id, timedelta(minutes=31), mode="video",
+                         video_path="/media/pti/x/clip.mp4")
+        assert tg.expire_stale_pending(db, now=self.NOW) == 2
+        db.refresh(photo); db.refresh(clip)
+        assert photo.result == clip.result == "fail"
+        assert photo.defect_count > 0 and clip.defect_count > 0
+
+    def test_expire_leaves_fresh_and_terminal(self, client, db):
+        u, _ = fleet_user(client, db, "exp3@example.com")
+        fresh = self._pti(db, u.id, timedelta(minutes=29))
+        passed = self._pti(db, u.id, timedelta(days=2), result="pass")
+        failed = self._pti(db, u.id, timedelta(days=2), result="fail", defect_count=2)
+        self._pti(db, u.id, timedelta(days=2))  # the only stale one
+        assert tg.expire_stale_pending(db, now=self.NOW) == 1
+        for row in (fresh, passed, failed):
+            db.refresh(row)
+        assert (fresh.result, fresh.defect_count) == ("pending", 0)
+        assert (passed.result, passed.defect_count) == ("pass", 0)
+        assert (failed.result, failed.defect_count) == ("fail", 2)
+
+    def test_expire_gives_awaiting_video_the_longer_threshold(self, client, db):
+        u, _ = fleet_user(client, db, "exp4@example.com")
+        pti = self._pti(db, u.id, timedelta(hours=2), mode="video")
+        assert tg.expire_stale_pending(db, now=self.NOW) == 0
+        db.refresh(pti)
+        assert pti.result == "pending"
+
+    def test_expire_defaults_to_the_current_time(self, client, db):
+        u, _ = fleet_user(client, db, "exp5@example.com")
+        self._pti(db, u.id, timedelta(0))  # NOW is long past by the real clock
+        assert tg.expire_stale_pending(db) == 1
+
+    def test_bot_sweeps_before_first_poll_and_survives_a_sweep_error(
+            self, monkeypatch, capsys):
+        calls = []
+
+        class StopLoop(BaseException):
+            pass
+
+        class Poller(FakeClient):
+            def __init__(self, token):
+                super().__init__()
+
+            def set_menu_button(self, *a):
+                pass
+
+            def get_updates(self, offset, timeout=50):
+                calls.append("poll")
+                if calls.count("poll") == 2:
+                    raise StopLoop
+                return []
+
+        def boom(db, now=None):
+            calls.append("sweep")
+            raise RuntimeError("db gone 123:secret")
+
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:secret")
+        monkeypatch.setattr(tg, "TelegramClient", Poller)
+        monkeypatch.setattr(tg, "expire_stale_pending", boom)
+        with pytest.raises(StopLoop):
+            cli.cmd_telegram_bot(argparse.Namespace(idle_interval=5))
+        assert calls == ["sweep", "poll", "poll"]  # once per interval, not per poll
+        out = capsys.readouterr().out
+        assert "RuntimeError" in out and "123:secret" not in out

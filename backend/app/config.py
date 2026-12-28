@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     # Alias that Google keeps pointed at the current Flash-Lite model, so it
     # won't 404 like a pinned version does once that version is retired.
     gemini_model: str = "gemini-flash-lite-latest"
+    # A PTI still "pending" after this long is expired to "fail": the TTL is for
+    # a video inspection awaiting its clip, the stuck limit for everything else.
+    pti_pending_ttl_hours: int = 3
+    pti_pending_stuck_minutes: int = 30
     # Driver AI shop-calling. Master kill switch — while false the get-quotes /
     # driver-accept endpoints 404 and both UIs hide their triggers. Engine is
     # "mock" (realistic quotes, no real dialing) until the RingCentral voice

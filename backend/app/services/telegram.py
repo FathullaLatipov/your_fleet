@@ -20,7 +20,7 @@ import secrets
 import threading
 import time
 import uuid
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl
 
@@ -237,6 +237,24 @@ def find_awaiting_video(db: Session, chat_id: int,
         select(PreTripInspection).where(*conds)
         .order_by(PreTripInspection.created_at.desc())
     ).scalars().first()
+
+
+def expire_stale_pending(db: Session, now: datetime | None = None) -> int:
+    """Fail closed any inspection whose verdict never came (finalize_pti died, or
+    the walk-around clip never arrived). Posts nothing; returns how many."""
+    now = now or utcnow()
+    ttl = timedelta(hours=get_settings().pti_pending_ttl_hours)
+    stuck = timedelta(minutes=get_settings().pti_pending_stuck_minutes)
+    rows = db.execute(select(PreTripInspection).where(
+        PreTripInspection.result == "pending")).scalars().all()
+    expired = 0
+    for pti in rows:
+        awaiting_clip = pti.mode == "video" and pti.video_path is None
+        if now - pti.performed_at > (ttl if awaiting_clip else stuck):
+            pti.result, pti.defect_count = "fail", len(PTI_ITEMS)
+            expired += 1
+    db.commit()
+    return expired
 
 
 def attach_walkaround(pti: PreTripInspection, content: bytes) -> bool:
