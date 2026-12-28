@@ -124,7 +124,8 @@ class TestTgWebApp:
                           "description": "flat left steer", "seen": "a flat tire", "matches": True}}
         monkeypatch.setattr("app.services.gemini.analyze_video", fake_analyze_video)
 
-        tg._analyze_pti_video(pti.id)
+        assert tg._fill_video_ai(pti) is True
+        db.commit()
 
         db.expire_all()
         pti = db.get(PreTripInspection, pti.id)
@@ -148,7 +149,11 @@ class TestTgWebApp:
                         data={"init_data": make_init_data(6666), "payload": json.dumps(payload)})
         assert r.status_code == 200 and r.json()["result"] == "pass"
         pti = db.execute(select(PreTripInspection).where(PreTripInspection.owner_user_id == u.id)).scalar_one()
-        assert pti.inspection_type == "post" and pti.defect_count == 0
+        assert pti.inspection_type == "post"
+        # The response is the driver's own flags; finalize_pti (run after it) stores
+        # the fail-closed verdict: the unphotographed part and all required ones.
+        from app.services.telegram import PTI_ITEMS
+        assert pti.result == "fail" and pti.defect_count == len(PTI_ITEMS) + 1
 
     def test_submit_rejects_non_image_upload(self, client, db, monkeypatch, tmp_path):
         monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
@@ -313,3 +318,83 @@ class TestTgTokenFlow:
         assert good.status_code == 200 and good.json()["unit_number"] == "104"
         bad = client.get(f"/api/tg/report/{pti.id}", params={"k": "wrong"})
         assert bad.status_code == 403
+
+
+class TestSubmitTriggersFinalize:
+    """Submit hands the verdict to finalize_pti; it only acks the chat itself."""
+
+    MP4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00moovdata"
+
+    def _wire(self, monkeypatch, tmp_path, gemini_on=True):
+        """Record what submit does, in order, instead of running it."""
+        calls = []
+
+        class _Chat:
+            def send_message(self, chat_id, text, buttons=None):
+                calls.append(("message", chat_id, text))
+
+            def send_link_button(self, chat_id, text, button_text, url):
+                calls.append(("link", chat_id, text))
+
+        monkeypatch.setattr("app.api.tg.get_settings",
+                            lambda: type("S", (), {"media_dir": str(tmp_path)})())
+        monkeypatch.setattr("app.services.gemini.is_configured", lambda: gemini_on)
+        monkeypatch.setattr("app.services.telegram.make_client", lambda: _Chat())
+        monkeypatch.setattr("app.api.tg.finalize_pti",
+                            lambda pti_id: calls.append(("finalize", pti_id)))
+        monkeypatch.setattr("app.api.tg._post_back",
+                            lambda *a: calls.append(("post_back",)), raising=False)
+        return calls
+
+    def _submit(self, client, db, email, chat_id, mode="photo", files=None):
+        u, _ = fleet_user(client, db, email)
+        tok = mint_token(db, u.id, chat_id=chat_id)
+        payload = {"mode": mode, "inspection_type": "pre", "overall": "all_good",
+                   "items": [{"key": "front", "label": "Front", "status": "ok"}]}
+        r = client.post("/api/tg/submit",
+                        data={"t": tok, "payload": json.dumps(payload)}, files=files)
+        assert r.status_code == 200, r.text
+        pti = db.execute(select(PreTripInspection).where(
+            PreTripInspection.owner_user_id == u.id)).scalar_one()
+        return r.json(), pti
+
+    def test_submit_schedules_finalize_and_acks(self, client, db, monkeypatch, tmp_path):
+        calls = self._wire(monkeypatch, tmp_path)
+        photo = ("photos", ("front__0.jpg", b"\xff\xd8\xff\xe0jpegdata", "image/jpeg"))
+        body, pti = self._submit(client, db, "fin1@example.com", -9101, files=[photo])
+        assert [c[0] for c in calls] == ["message", "finalize"]  # ack first, no _post_back
+        assert calls[0][1] == -9101 and "Analyzing" in calls[0][2]
+        assert calls[1][1] == pti.id
+        assert body == {"ok": True, "result": "pass", "defects": 0, "photos": 1,
+                        "awaiting_video": False, "analyzing": True}
+
+    def test_submit_finalizes_without_gemini(self, client, db, monkeypatch, tmp_path):
+        # finalize_pti posts the driver-flag verdict itself when AI is off.
+        calls = self._wire(monkeypatch, tmp_path, gemini_on=False)
+        body, pti = self._submit(client, db, "fin2@example.com", -9102)
+        assert calls[-1] == ("finalize", pti.id)
+        assert body["analyzing"] is False
+        assert "Analyzing" not in calls[0][2]  # don't promise a review that won't run
+
+    def test_submit_with_clip_schedules_finalize(self, client, db, monkeypatch, tmp_path):
+        calls = self._wire(monkeypatch, tmp_path)
+        clip = ("video", ("walk.mp4", self.MP4, "video/mp4"))
+        _, pti = self._submit(client, db, "fin3@example.com", -9103, mode="video", files=[clip])
+        assert [c[0] for c in calls] == ["message", "finalize"]
+        assert calls[1][1] == pti.id
+
+    def test_submit_awaiting_video_defers(self, client, db, monkeypatch, tmp_path):
+        calls = self._wire(monkeypatch, tmp_path)
+        body, _ = self._submit(client, db, "fin4@example.com", -9104, mode="video")
+        assert body["awaiting_video"] is True
+        assert calls == []
+
+    def test_failed_ack_does_not_block_finalize(self, client, db, monkeypatch, tmp_path):
+        calls = self._wire(monkeypatch, tmp_path)
+
+        def no_token():
+            raise RuntimeError("TELEGRAM_BOT_TOKEN is not set.")
+
+        monkeypatch.setattr("app.services.telegram.make_client", no_token)
+        _, pti = self._submit(client, db, "fin5@example.com", -9105)
+        assert calls == [("finalize", pti.id)]

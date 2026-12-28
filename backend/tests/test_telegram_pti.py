@@ -1,5 +1,10 @@
 """Telegram bot: linking drivers and launching the Mini App. The inspection
 itself runs in the web app (see test_tg_webapp)."""
+import threading
+
+import httpx
+import pytest
+from app.db import SessionLocal
 from app.models import (
     DriverLinkCode,
     FleetDriver,
@@ -78,6 +83,54 @@ def _awaiting_video_pti(db, owner_id, chat_id, tg_user_id=None):
 
 
 class TestWalkaroundVideo:
+    @pytest.fixture(autouse=True)
+    def finalized(self, monkeypatch):
+        """Stand in for finalize_pti: record what its thread was given and saw."""
+        done = threading.Event()
+        calls = []
+
+        def fake_finalize(pti_id):
+            with SessionLocal() as s:  # its own session, like the real one
+                row = s.get(PreTripInspection, pti_id)
+                calls.append({"id": pti_id, "video_path": row.video_path,
+                              "thread": threading.current_thread()})
+            done.set()
+
+        monkeypatch.setattr("app.api.tg.finalize_pti", fake_finalize)
+        return done, calls
+
+    def test_handle_video_starts_finalize_thread_and_acks(
+            self, client, db, monkeypatch, finalized):
+        monkeypatch.setattr("app.services.gemini.is_configured", lambda: True)
+        u, _ = fleet_user(client, db, "vid6@example.com")
+        db.add(TelegramLink(chat_id=4006, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        pti = _awaiting_video_pti(db, u.id, 4006)
+        fc = FakeClient(file_bytes=MP4_BYTES)
+        tg.handle_update(db, {}, _video_msg(1, 4006), fc)
+
+        done, calls = finalized
+        assert done.wait(5), "finalize_pti was never started"
+        assert len(calls) == 1 and calls[0]["id"] == pti.id
+        assert calls[0]["video_path"].endswith(".mp4")  # clip committed before the thread
+        worker = calls[0]["thread"]
+        assert worker is not threading.main_thread() and worker.daemon
+        # Only the ack: the verdict is finalize_pti's to post.
+        assert len(fc.sent) == 1 and fc.sent[0][0] == 4006 and "Analyzing" in fc.sent[0][1]
+        assert fc.links == []
+
+    def test_failed_ack_still_starts_finalize(self, client, db, finalized):
+        u, _ = fleet_user(client, db, "vid7@example.com")
+        db.add(TelegramLink(chat_id=4007, owner_user_id=u.id, driver_name="Rick")); db.commit()
+        pti = _awaiting_video_pti(db, u.id, 4007)
+
+        class Blocked(FakeClient):
+            def send_message(self, chat_id, text, buttons=None):
+                raise httpx.ConnectError("bot was blocked")
+
+        tg.handle_update(db, {}, _video_msg(1, 4007), Blocked(file_bytes=MP4_BYTES))
+        done, calls = finalized
+        assert done.wait(5) and calls[0]["id"] == pti.id
+
     def test_video_message_attaches_to_awaiting_inspection(self, client, db):
         u, _ = fleet_user(client, db, "vid1@example.com")
         db.add(TelegramLink(chat_id=4001, owner_user_id=u.id, driver_name="Rick")); db.commit()
@@ -87,7 +140,7 @@ class TestWalkaroundVideo:
         db.refresh(pti)
         assert pti.video_path and pti.video_path.endswith(".mp4")
         assert fc.downloaded == ["videos/clip_0.mp4"]
-        assert fc.links and fc.links[0][0] == 4001  # result posted with report link
+        assert fc.sent and fc.sent[0][0] == 4001  # acked in the chat it came from
 
     def test_video_without_awaiting_inspection_is_handled(self, client, db):
         u, _ = fleet_user(client, db, "vid2@example.com")

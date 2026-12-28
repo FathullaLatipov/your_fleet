@@ -14,8 +14,10 @@ import hashlib
 import hmac
 import html
 import json
+import logging
 import os
 import secrets
+import threading
 import time
 import uuid
 from datetime import timedelta, timezone
@@ -28,8 +30,10 @@ from sqlalchemy.orm import Session
 
 from app.config import get_settings
 from app.models import DriverLinkCode, PreTripInspection, PtiToken, TelegramLink, utcnow
+from app.services import gemini
 
 API = "https://api.telegram.org"
+log = logging.getLogger(__name__)
 
 TOKEN_TTL = timedelta(hours=3)
 
@@ -252,18 +256,15 @@ def attach_walkaround(pti: PreTripInspection, content: bytes) -> bool:
     return True
 
 
-def post_video_result(client: TelegramClient, pti: PreTripInspection) -> None:
-    """Once the clip is attached, post the inspection result + report link to the
-    chat — the same message a photo inspection posts, just deferred until now."""
-    from app.api.tg import report_sig  # lazy: avoids import cycle
-    base = get_settings().frontend_url.rstrip("/")
-    url = f"{base}/tg/report?id={pti.id}&k={report_sig(pti.id)}"
-    label = "Post-trip" if pti.inspection_type == "post" else "Pre-trip"
-    outcome = "✅ All clear" if pti.result == "pass" else f"⚠️ {pti.defect_count} issue(s) flagged"
-    who = f" · {html.escape(pti.driver_name)}" if pti.driver_name else ""
-    where = f" — Unit #{html.escape(pti.unit_number)}" if pti.unit_number else ""
-    text = f"{outcome}\n<b>{label} inspection done</b>{where}{who}"
-    post_result(client, pti.chat_id, text, url)
+def send_analyzing_ack(client: TelegramClient, chat_id: int) -> None:
+    """Tell the chat the inspection is in and the verdict will follow. Best
+    effort: it must never keep the verdict itself from being produced."""
+    text = ("🔎 Analyzing your inspection…" if gemini.is_configured()
+            else "📥 Inspection received.")
+    try:
+        client.send_message(chat_id, f"{text} The result will be posted here.")
+    except httpx.HTTPError as e:
+        log.warning("PTI ack failed: %s", type(e).__name__)
 
 
 def _handle_video(db: Session, chat_id: int, vinfo: dict, client: TelegramClient,
@@ -286,8 +287,11 @@ def _handle_video(db: Session, chat_id: int, vinfo: dict, client: TelegramClient
     if not attach_walkaround(pti, client.download_file(file_path)):
         client.send_message(chat_id, "That didn't look like a video I can store. Please send an MP4 or MOV clip.")
         return
-    db.commit()
-    post_video_result(client, pti)
+    db.commit()  # finalize_pti reads the clip from its own session
+    from app.api.tg import finalize_pti  # lazy: avoids import cycle
+    send_analyzing_ack(client, chat_id)
+    # The bot is one synchronous poll loop: review the clip off it.
+    threading.Thread(target=finalize_pti, args=(pti.id,), daemon=True).start()
 
 
 def _connected_menu(client: TelegramClient, chat_id: int, driver_name: str | None) -> None:

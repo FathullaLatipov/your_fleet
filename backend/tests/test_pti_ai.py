@@ -113,19 +113,12 @@ def test_background_review_keeps_clean_verdicts(db, monkeypatch, tmp_path):
     class _S:
         media_dir = str(tmp_path)
 
-    class _Session:
-        def __enter__(self):
-            return db
-
-        def __exit__(self, *a):
-            return False
-
     monkeypatch.setattr(tg_api, "get_settings", lambda: _S())
-    monkeypatch.setattr(tg_api, "SessionLocal", lambda: _Session())
     clean = {"defect": False, "severity": None, "description": "", "seen": "a wheel", "matches": True}
     monkeypatch.setattr(tg_api.gemini, "analyze_photo", lambda *a, **kw: dict(clean))
 
-    tg_api._analyze_pti(pti.id)
+    assert tg_api._fill_photo_ai(pti) is True
+    db.commit()
     db.refresh(pti)
     brakes, tires = pti.items
     assert brakes["ai"] == clean          # reviewed and clean -> still recorded

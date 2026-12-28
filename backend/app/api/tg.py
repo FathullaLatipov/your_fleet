@@ -182,17 +182,13 @@ def _result_link(pti_id, unit: str | None, driver: str | None,
     return f"<b>{label} inspection done</b>{where}{who}", url
 
 
-def _post_back(chat_id: int, pti_id, unit: str | None, driver: str | None,
-               itype: str, result: str, defects: int) -> None:
-    """Best-effort: post the result back to the chat the inspection was launched
-    from, with a link to the read-only report. Never raises into the request."""
+def _ack(chat_id: int) -> None:
+    """Background: tell the chat the inspection arrived. Never raises — a failing
+    background task would stop finalize_pti, queued behind it, from running."""
     try:
-        summary, url = _result_link(pti_id, unit, driver, itype)  # stubbed in tests -> aborts here
-        outcome = "✅ All clear" if result == "pass" else f"⚠️ {defects} issue(s) flagged"
-        _client = tg.make_client()
-        tg.post_result(_client, chat_id, f"{outcome}\n{summary}", url)
-    except Exception:
-        pass
+        tg.send_analyzing_ack(tg.make_client(), chat_id)
+    except Exception as e:
+        log.warning("PTI ack failed: %s", type(e).__name__)
 
 
 AI_PHOTOS_PER_ITEM = 3
@@ -241,15 +237,6 @@ def _fill_photo_ai(pti: PreTripInspection) -> bool:
     return answered
 
 
-def _analyze_pti(pti_id) -> None:
-    """Background: ask Gemini about each photographed item and attach a defect
-    SUGGESTION (never a confirmed defect) for the manager to review."""
-    with SessionLocal() as db:
-        pti = db.get(PreTripInspection, pti_id)
-        if pti is not None and _fill_photo_ai(pti):
-            db.commit()
-
-
 _VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime",
                "webm": "video/webm", "avi": "video/x-msvideo"}
 
@@ -288,16 +275,6 @@ def _fill_video_ai(pti: PreTripInspection) -> bool:
 def _blank_item(part: dict) -> dict:
     return {"key": part["key"], "label": part["label"],
             "status": "ok", "note": "", "photos": []}
-
-
-def _analyze_pti_video(pti_id) -> None:
-    """Background: have Gemini review the walk-around video against the checklist
-    and attach per-item defect SUGGESTIONS (a manager still confirms each one).
-    Video-mode inspections carry no per-item photos, so this is their AI pass."""
-    with SessionLocal() as db:
-        pti = db.get(PreTripInspection, pti_id)
-        if pti is not None and _fill_video_ai(pti):
-            db.commit()
 
 
 def _verdict(pti: PreTripInspection, ai_ran: bool) -> Verdict:
@@ -539,21 +516,17 @@ async def submit(background: BackgroundTasks,
     if ctx.token is not None:
         ctx.token.used_at = utcnow()  # one-time: spend the link
     db.commit()
-    # Best-effort AI review (suggestions only), off the request path: photos for
-    # photo mode, the walk-around video for video mode.
-    if saved and gemini.is_configured():
-        background.add_task(_analyze_pti, pti.id)
-    if pti.mode == "video" and pti.video_path and gemini.is_configured():
-        background.add_task(_analyze_pti_video, pti.id)
-    # Post the result back to the chat it was launched from (group or private).
+    # The AI review and the verdict post happen in finalize_pti, off the request
+    # path. It runs with or without Gemini, so it is not gated on the key.
     # A video-mode inspection that's still waiting for its clip defers this —
-    # the bot posts the result once the driver sends the walk-around video.
+    # the bot finalizes it once the driver sends the walk-around video.
     awaiting_video = pti.mode == "video" and pti.video_path is None
     if ctx.chat_id and not awaiting_video:
-        background.add_task(_post_back, ctx.chat_id, pti.id, pti.unit_number,
-                            driver_name, pti.inspection_type, result, len(defects))
+        background.add_task(_ack, ctx.chat_id)
+        background.add_task(finalize_pti, pti.id)
+    # result/defects are the driver's own flags; the gated verdict follows in chat.
     return {"ok": True, "result": result, "defects": len(defects), "photos": saved,
-            "awaiting_video": awaiting_video}
+            "awaiting_video": awaiting_video, "analyzing": gemini.is_configured()}
 
 
 @router.get("/report/{pti_id}")
