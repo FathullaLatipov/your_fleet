@@ -5,6 +5,10 @@ from app.services.pti import Verdict, pti_verdict, verdict_body
 
 ADVISORY = "Advisory AI review — not an official DOT inspection."
 UNAVAILABLE = "(AI check unavailable — reviewed from the driver's checklist only.)"
+ADVISORY_LINE = f"<i>{ADVISORY}</i>"
+NO_AI_LINES = f"{UNAVAILABLE}\n<i>Not an official DOT inspection.</i>"
+FAIL_HEAD = "❌ This inspection won't pass PTI (not DOT-compliant).\nIssues found:"
+RESHOOT_HEAD = "⚠️ Couldn't verify these parts — please redo the inspection and capture:"
 
 
 _CLEAN = object()  # default: the AI confirmed the part and saw nothing wrong
@@ -112,13 +116,14 @@ def test_verdict_body_fail_lists_each_part_html_escaped():
         _item("Brakes", status="skipped"),
     ]
     body = verdict_body(pti_verdict(items, "photo", ai_ran=True))
-    assert body.startswith("❌ This inspection won't pass PTI (not DOT-compliant).")
-    assert "Issues found:" in body
-    assert "• Tires &amp; Wheels — tread &lt;2mm &amp; cracked (major)" in body
-    assert "• Lights — lens chipped (minor)" in body
-    assert "Also couldn't verify:\n• Brakes" in body
-    assert "<2mm" not in body
-    assert UNAVAILABLE not in body
+    assert body == (
+        f"{FAIL_HEAD}\n"
+        "• Tires &amp; Wheels — tread &lt;2mm &amp; cracked (major)\n"
+        "• Lights — lens chipped (minor)\n"
+        "Also couldn't verify:\n"
+        "• Brakes\n"
+        f"{ADVISORY_LINE}"
+    )
 
 
 def test_verdict_body_reshoot_and_pass_and_unavailable():
@@ -129,19 +134,15 @@ def test_verdict_body_reshoot_and_pass_and_unavailable():
             ai_ran=True,
         )
     )
-    assert reshoot == (
-        "⚠️ Couldn't verify these parts — please redo the inspection and capture:\n"
-        "• Tires\n"
-        "• Lights &lt;rear&gt;"
-    )
+    assert reshoot == f"{RESHOOT_HEAD}\n• Tires\n• Lights &lt;rear&gt;\n{ADVISORY_LINE}"
 
     passed = verdict_body(pti_verdict([_item("Tires")], "photo", ai_ran=True))
-    assert passed == f"✅ Passed the AI pre-trip check.\n<i>{ADVISORY}</i>"
+    assert passed == f"✅ Passed the AI pre-trip check.\n{ADVISORY_LINE}"
 
     no_ai = verdict_body(Verdict("pass", [], [], 0, ai_ran=False))
     assert no_ai == (
         "✅ Inspection submitted — no issues on the driver's checklist.\n"
-        f"{UNAVAILABLE}"
+        f"{NO_AI_LINES}"
     )
     assert "Passed the AI pre-trip check" not in no_ai
     assert ADVISORY not in no_ai
@@ -203,3 +204,24 @@ def test_empty_inspection_never_passes():
 def test_unknown_mode_raises():
     with pytest.raises(ValueError):
         pti_verdict([_item("Tires")], "audio", ai_ran=True)
+
+
+@pytest.mark.parametrize("ai_severity", ["minor", None])
+def test_driver_flag_is_never_downgraded_by_ai(ai_severity):
+    ai = _ai(defect=True, severity=ai_severity, description="scuffed")
+    items = [_item("Tires", status="defect", note="flat", ai=ai)]
+    v = pti_verdict(items, "photo", ai_ran=True)
+    assert v.failing == [{"label": "Tires", "reason": "flat", "severity": "major"}]
+    assert "• Tires — flat (major)" in verdict_body(v)
+
+
+def test_fail_body_without_ai_keeps_the_dot_caveat():
+    items = [_item("Tires", status="defect", note="flat", ai=None)]
+    body = verdict_body(pti_verdict(items, "video", ai_ran=False))
+    assert body == f"{FAIL_HEAD}\n• Tires — flat (major)\n{NO_AI_LINES}"
+
+
+def test_reshoot_body_without_ai_keeps_the_dot_caveat():
+    items = [_item("Tires", status="skipped", ai=None)]
+    body = verdict_body(pti_verdict(items, "video", ai_ran=False))
+    assert body == f"{RESHOOT_HEAD}\n• Tires\n{NO_AI_LINES}"

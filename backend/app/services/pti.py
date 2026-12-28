@@ -44,7 +44,8 @@ def pti_verdict(
             failing.append({
                 "label": item["label"],
                 "reason": note or seen_by_ai.get("description") or "",
-                "severity": seen_by_ai.get("severity") or "major",
+                # A human flag is never downgraded by the AI's rating.
+                "severity": "major" if driver_flag else ai.get("severity") or "major",
             })
         elif (
             item.get("status") == "skipped"
@@ -92,13 +93,16 @@ def verdict_body(v: Verdict) -> str:
             *unverified,
         ]
     elif v.ai_ran:
-        lines = [
-            "✅ Passed the AI pre-trip check.",
-            "<i>Advisory AI review — not an official DOT inspection.</i>",
-        ]
+        lines = ["✅ Passed the AI pre-trip check."]
     else:
         lines = ["✅ Inspection submitted — no issues on the driver's checklist."]
 
-    if not v.ai_ran:
-        lines.append("(AI check unavailable — reviewed from the driver's checklist only.)")
+    # Every outcome carries the caveat; it only says "AI review" if one ran.
+    if v.ai_ran:
+        lines.append("<i>Advisory AI review — not an official DOT inspection.</i>")
+    else:
+        lines += [
+            "(AI check unavailable — reviewed from the driver's checklist only.)",
+            "<i>Not an official DOT inspection.</i>",
+        ]
     return "\n".join(lines)
