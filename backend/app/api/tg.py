@@ -12,6 +12,7 @@ import json
 import logging
 import threading
 import uuid
+from dataclasses import replace
 from datetime import timezone
 from pathlib import Path
 
@@ -352,14 +353,20 @@ def finalize_pti(pti_id) -> None:
                 return
             _finalized.add(key)
         try:
-            ai_ran = False
+            ai_ran = review_crashed = False
             if gemini.is_configured():
                 fill = _fill_video_ai if pti.mode == "video" else _fill_photo_ai
                 try:
                     ai_ran = fill(pti)
                 except Exception as e:  # never leave the driver without a verdict
+                    review_crashed = True
                     log.error("PTI AI review failed for %s: %s", key, type(e).__name__)
             v = _verdict(pti, ai_ran)
+            # An outage falls back to the driver's checklist; a crash in the
+            # review is our bug, so it must not let an unverified inspection pass.
+            if review_crashed and v.result != "fail":
+                parts = [p["label"] for p in tg.PTI_ITEMS]
+                v = replace(v, result="fail", uncaptured=parts, defect_count=len(parts))
             # The sweep may have expired this row during the review. Lock it and
             # settle it only while it is still pending (no db.refresh: that would
             # drop the AI findings held on `pti`).

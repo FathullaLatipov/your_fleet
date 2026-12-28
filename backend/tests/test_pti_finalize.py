@@ -223,6 +223,25 @@ def test_finalize_gemini_crash_still_posts(client, db, monkeypatch, tmp_path, po
     assert "AI check unavailable" in posts[0][1]
 
 
+def test_finalize_fails_closed_on_unexpected_ai_error(
+        client, db, monkeypatch, tmp_path, posts):
+    """A bug in the review is not an outage: nothing was verified, so no pass."""
+    u = _owner(client, db, "bug1@example.com")
+    pti = _video_pti(db, u.id, tmp_path, result="pending")
+
+    def boom(*a, **kw):
+        raise ValueError("boom")
+    monkeypatch.setattr(gemini, "analyze_video", boom)
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == len(KEYS)
+    [(_, text, _)] = posts
+    assert "✅" not in text and "Couldn't verify these parts" in text
+    assert all(f"• {p['label']}" in text for p in tgsvc.PTI_ITEMS)
+
+
 def test_finalize_partial_photo_failure_reshoots_that_part(
         client, db, monkeypatch, tmp_path, posts):
     u = _owner(client, db, "fin6@example.com")
