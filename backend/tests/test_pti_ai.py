@@ -106,13 +106,55 @@ def test_api_error_is_logged_not_silent(monkeypatch, caplog):
 
 _PHOTO = b"\xff\xd8\xffdata"
 _ITEMS = [{"key": "front", "label": "Front of truck"}]
-# 400 is how Gemini reports a dead API key, 404 a wrong model name.
-_UNREACHABLE = [201, 400, 401, 403, 404, 413, 429, 500, 503]
+# 404 is a wrong model name. A 400 depends on its body, see _CONFIG_400.
+_UNREACHABLE = [201, 401, 403, 404, 429, 500, 503]
 
 
 class _BadJson(_Resp):
     def json(self):
         raise ValueError("Expecting value")
+
+
+def _error(status_code, message="Unable to process input image.",
+           status="INVALID_ARGUMENT", reason=None):
+    error = {"code": status_code, "message": message, "status": status}
+    if reason:
+        error["details"] = [{"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                             "reason": reason}]
+    return _Resp(status_code, {"error": error}, text=message)
+
+
+# A 400 that is about our key or project, not about the media.
+_CONFIG_400 = {
+    "key-invalid-reason": _error(400, "API key expired.", reason="API_KEY_INVALID"),
+    "unauthenticated": _error(400, "nope", status="UNAUTHENTICATED"),
+    "permission-denied": _error(400, "nope", status="PERMISSION_DENIED"),
+    "key-message": _error(400, "API Key Not Valid. Please pass a valid API key."),
+}
+# Everything else in the 4xx range is Gemini refusing what we sent.
+_MEDIA_4XX = {
+    "400-media": _error(400),
+    "400-other-reason": _error(400, reason="FIELD_INVALID"),
+    "400-no-body": _Resp(400, text="bad"),
+    "400-not-json": _BadJson(400, text="<html>"),
+    "400-odd-shape": _Resp(400, {"error": "bad"}),
+    "400-odd-details": _Resp(400, {"error": {"status": ["x"], "details": ["x"], "message": 7}}),
+    "413": _Resp(413, text="too large"),
+    "415": _Resp(415, text="unsupported"),
+}
+
+
+@pytest.mark.parametrize("resp", _CONFIG_400.values(), ids=_CONFIG_400)
+def test_analyze_photo_config_400_raises(monkeypatch, resp):
+    _with_key(monkeypatch, resp)
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_photo(_PHOTO, "Brakes")
+
+
+@pytest.mark.parametrize("resp", _MEDIA_4XX.values(), ids=_MEDIA_4XX)
+def test_analyze_photo_media_4xx_returns_none(monkeypatch, resp):
+    _with_key(monkeypatch, resp)
+    assert gemini.analyze_photo(_PHOTO, "Brakes") is None
 
 
 def _answer(text):
@@ -217,9 +259,9 @@ def _video(monkeypatch, start=None, fin=None, poll=None, generate=None):
     {"generate": httpx.ConnectError("x")},
     {"generate": _Resp(503, text="down")},
     {"generate": _Resp(403, text="denied")},
-    {"start": _Resp(400, text="API_KEY_INVALID")},
-    {"fin": _Resp(400, text="bad file")},
-    {"generate": _Resp(400, text="cannot decode")},
+    {"start": _CONFIG_400["key-invalid-reason"]},
+    {"fin": _CONFIG_400["key-invalid-reason"]},
+    {"generate": _CONFIG_400["key-invalid-reason"]},
     {"generate": _Resp(404, text="no model")},
 ], ids=["start-transport", "start-503", "finalize-transport", "finalize-429",
         "poll-transport", "poll-500", "generate-transport", "generate-503",
@@ -242,26 +284,44 @@ def test_analyze_video_unreachable_raises(monkeypatch, fail):
     {"generate": _answer("{}")},
     {"generate": _answer('{"items": []}')},
     {"generate": _answer('{"items": [{"key": ["front"]}]}')},
+    {"start": _error(400)},
+    {"fin": _error(400)},
+    {"fin": _Resp(413, text="too large")},
+    {"generate": _error(400)},
+    {"generate": _Resp(415, text="unsupported")},
 ], ids=["start-no-url", "finalize-not-json",
         "finalize-not-object", "failed", "poll-failed", "poll-timeout",
         "generate-not-json", "generate-no-items", "generate-empty-items",
-        "generate-unhashable-key"])
+        "generate-unhashable-key", "start-400", "finalize-400", "finalize-413",
+        "generate-400", "generate-415"])
 def test_analyze_video_rejected_returns_none(monkeypatch, fail):
     _video(monkeypatch, **fail)
     assert gemini.analyze_video(b"mp4", _ITEMS) is None
 
 
-@pytest.mark.parametrize("status", [400, 404])
-def test_analyze_video_poll_error_raises_at_once(monkeypatch, status):
+def _poll_once(monkeypatch, resp):
     _video(monkeypatch, fin=_file("PROCESSING"))
     polls = []
 
     def get(*a, **kw):
         polls.append(1)
-        return _Resp(status, {}, text="gone")
+        return resp
     monkeypatch.setattr(gemini.httpx, "get", get)
+    return polls
+
+
+@pytest.mark.parametrize("resp", [_CONFIG_400["key-invalid-reason"], _Resp(404, {}, text="gone")],
+                         ids=["config-400", "404"])
+def test_analyze_video_poll_error_raises_at_once(monkeypatch, resp):
+    polls = _poll_once(monkeypatch, resp)
     with pytest.raises(gemini.GeminiUnavailable):
         gemini.analyze_video(b"mp4", _ITEMS)
+    assert len(polls) == 1
+
+
+def test_analyze_video_poll_media_400_returns_none_at_once(monkeypatch):
+    polls = _poll_once(monkeypatch, _error(400))
+    assert gemini.analyze_video(b"mp4", _ITEMS) is None
     assert len(polls) == 1
 
 
