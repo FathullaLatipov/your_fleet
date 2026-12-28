@@ -1,4 +1,7 @@
 """AI defect suggestions on inspections: Gemini gating + confirm/dismiss."""
+import httpx
+import pytest
+
 from app.models import InspectionDefect, PreTripInspection, Vehicle
 from app.services import gemini
 from sqlalchemy import select
@@ -6,9 +9,13 @@ from tests.test_api import client  # noqa: F401
 from tests.test_fleet import fleet_user
 
 
-def test_gemini_idle_without_key_returns_none():
-    # No GEMINI_API_KEY in the test settings -> no network call, no suggestion.
-    assert gemini.analyze_photo(b"\xff\xd8\xffdata", "Brakes") is None
+def test_gemini_without_key_is_unavailable(monkeypatch):
+    # No GEMINI_API_KEY in the test settings -> no network call, "unreachable".
+    monkeypatch.setattr(gemini.httpx, "post", lambda *a, **kw: pytest.fail("network call"))
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_photo(b"\xff\xd8\xffdata", "Brakes")
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_video(b"mp4", _ITEMS)
 
 
 def _pti_with_ai(db, owner_id, vehicle_id, unit):
@@ -90,8 +97,163 @@ def test_clean_photo_still_returns_a_verdict(monkeypatch):
 def test_api_error_is_logged_not_silent(monkeypatch, caplog):
     _with_key(monkeypatch, _Resp(429, text="quota exceeded"))
     with caplog.at_level("WARNING"):
-        assert gemini.analyze_photo(b"\xff\xd8\xffdata", "Brakes") is None
+        with pytest.raises(gemini.GeminiUnavailable):
+            gemini.analyze_photo(b"\xff\xd8\xffdata", "Brakes")
     assert "429" in caplog.text and "quota exceeded" in caplog.text
+
+
+# --- unreachable (raise) vs reached-but-unusable (None) ---
+
+_PHOTO = b"\xff\xd8\xffdata"
+_ITEMS = [{"key": "front", "label": "Front of truck"}]
+_UNREACHABLE = [401, 403, 429, 500, 503]
+
+
+class _BadJson(_Resp):
+    def json(self):
+        raise ValueError("Expecting value")
+
+
+def _answer(text):
+    return _Resp(200, {"candidates": [{"content": {"parts": [{"text": text}]}}]})
+
+
+def _raiser(exc):
+    def boom(*a, **kw):
+        raise exc
+    return boom
+
+
+@pytest.mark.parametrize("status", _UNREACHABLE)
+def test_analyze_photo_unreachable_status_raises(monkeypatch, status):
+    _with_key(monkeypatch, _Resp(status, text="nope"))
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_photo(_PHOTO, "Brakes")
+
+
+@pytest.mark.parametrize("exc", [httpx.ConnectError, httpx.ReadTimeout])
+def test_analyze_photo_transport_error_raises_without_secrets(monkeypatch, caplog, exc):
+    _with_key(monkeypatch, None)
+    monkeypatch.setattr(gemini.httpx, "post", _raiser(exc("https://x/?key=SECRET-KEY")))
+    with caplog.at_level("WARNING"):
+        with pytest.raises(gemini.GeminiUnavailable) as err:
+            gemini.analyze_photo(_PHOTO, "Brakes")
+    assert "SECRET-KEY" not in caplog.text and "SECRET-KEY" not in str(err.value)
+    assert exc.__name__ in caplog.text
+
+
+@pytest.mark.parametrize("resp", [
+    _Resp(400, text="bad image"), _Resp(404, text="no model"),
+    _BadJson(200), _answer("not json"), _answer("[1]"), _Resp(200, {}),
+    _Resp(200, {"candidates": [{"content": {"parts": ["x"]}}]}),
+], ids=["400", "404", "body-not-json", "text-not-json", "text-not-object",
+        "no-candidates", "part-not-object"])
+def test_analyze_photo_rejected_returns_none(monkeypatch, resp):
+    _with_key(monkeypatch, resp)
+    assert gemini.analyze_photo(_PHOTO, "Brakes") is None
+
+
+def test_analyze_empty_media_returns_none(monkeypatch):
+    _with_key(monkeypatch, None)
+    monkeypatch.setattr(gemini.httpx, "post", lambda *a, **kw: pytest.fail("network call"))
+    assert gemini.analyze_photo(b"", "Brakes") is None
+    assert gemini.analyze_video(b"", _ITEMS) is None
+
+
+def test_analyze_photo_success_returns_dict(monkeypatch):
+    _with_key(monkeypatch, _answer(
+        '{"seen": "a hose", "matches": true, "defect": true, "description": "leak"}'))
+    assert gemini.analyze_photo(_PHOTO, "Brakes") == {
+        "defect": True, "severity": "major", "description": "leak",
+        "seen": "a hose", "matches": True}
+
+
+_UP_URL = "https://upload.invalid/session"
+
+
+def _start():
+    r = _Resp(200)
+    r.headers = {"x-goog-upload-url": _UP_URL}
+    return r
+
+
+def _file(state):
+    return _Resp(200, {"file": {"name": "files/1", "uri": "u://1", "state": state}})
+
+
+def _video(monkeypatch, start=None, fin=None, poll=None, generate=None):
+    """Fake the three POSTs + the poll GET. An exception instance is raised."""
+    replies = {"start": start or _start(), "fin": fin or _file("ACTIVE"),
+               "poll": poll or _file("ACTIVE"), "generate": generate}
+
+    def reply(step):
+        r = replies[step]
+        if isinstance(r, Exception):
+            raise r
+        if r is None:
+            pytest.fail(f"unexpected {step} call")
+        if not hasattr(r, "headers"):
+            r.headers = {}
+        return r
+
+    def post(url, *a, **kw):
+        if url == _UP_URL:
+            return reply("fin")
+        return reply("generate" if url.endswith(":generateContent") else "start")
+
+    _with_key(monkeypatch, None)
+    monkeypatch.setattr(gemini.httpx, "post", post)
+    monkeypatch.setattr(gemini.httpx, "get", lambda *a, **kw: reply("poll"))
+    monkeypatch.setattr(gemini.time, "sleep", lambda s: None)
+
+
+@pytest.mark.parametrize("fail", [
+    {"start": httpx.ConnectError("x")},
+    {"start": _Resp(503, text="down")},
+    {"fin": httpx.WriteTimeout("x")},
+    {"fin": _Resp(429, text="quota")},
+    {"fin": _file("PROCESSING"), "poll": httpx.ReadTimeout("x")},
+    {"fin": _file("PROCESSING"), "poll": _Resp(500, {}, text="down")},
+    {"generate": httpx.ConnectError("x")},
+    {"generate": _Resp(503, text="down")},
+    {"generate": _Resp(403, text="denied")},
+], ids=["start-transport", "start-503", "finalize-transport", "finalize-429",
+        "poll-transport", "poll-500", "generate-transport", "generate-503",
+        "generate-403"])
+def test_analyze_video_unreachable_raises(monkeypatch, fail):
+    _video(monkeypatch, **fail)
+    with pytest.raises(gemini.GeminiUnavailable):
+        gemini.analyze_video(b"mp4", _ITEMS)
+
+
+@pytest.mark.parametrize("fail", [
+    {"start": _Resp(400, text="bad file")},
+    {"start": _Resp(200)},  # no upload URL
+    {"fin": _Resp(400, text="bad file")},
+    {"fin": _BadJson(200)},
+    {"fin": _Resp(200, ["x"])},
+    {"fin": _file("FAILED")},
+    {"fin": _file("PROCESSING"), "poll": _file("FAILED")},
+    {"fin": _file("PROCESSING"), "poll": _file("PROCESSING")},  # times out
+    {"generate": _Resp(400, text="cannot decode")},
+    {"generate": _BadJson(200)},
+    {"generate": _answer("{}")},
+    {"generate": _answer('{"items": []}')},
+], ids=["start-400", "start-no-url", "finalize-400", "finalize-not-json",
+        "finalize-not-object", "failed", "poll-failed", "poll-timeout",
+        "generate-400", "generate-not-json", "generate-no-items",
+        "generate-empty-items"])
+def test_analyze_video_rejected_returns_none(monkeypatch, fail):
+    _video(monkeypatch, **fail)
+    assert gemini.analyze_video(b"mp4", _ITEMS) is None
+
+
+def test_analyze_video_success_returns_findings(monkeypatch):
+    _video(monkeypatch, fin=_file("PROCESSING"), generate=_answer(
+        '{"items": [{"key": "front", "seen": "bumper", "matches": true, "defect": false}]}'))
+    assert gemini.analyze_video(b"mp4", _ITEMS) == {"front": {
+        "defect": False, "severity": None, "description": "",
+        "seen": "bumper", "matches": True}}
 
 
 def test_background_review_keeps_clean_verdicts(db, monkeypatch, tmp_path):

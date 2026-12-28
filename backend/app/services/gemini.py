@@ -33,16 +33,30 @@ _PROMPT = (
 log = logging.getLogger(__name__)
 
 
+class GeminiUnavailable(Exception):
+    """Gemini couldn't be reached (not configured, transport error, auth, quota
+    or server outage). Distinct from a None result: Gemini answered, but the
+    media or its answer is unusable."""
+
+
+def _check_reachable(status: int) -> None:
+    if status in (401, 403, 429) or status >= 500:
+        raise GeminiUnavailable(f"HTTP {status}")
+
+
 def is_configured() -> bool:
     return bool(get_settings().gemini_api_key)
 
 
 def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg") -> dict | None:
     """Return {"defect": bool, "severity": str|None, "description": str,
-    "seen": str, "matches": bool} or None if Gemini isn't configured or the
-    call fails. Never raises; failures are logged so they aren't invisible."""
+    "seen": str, "matches": bool}, or None if Gemini responded but the photo or
+    its answer is unusable. Raises GeminiUnavailable if Gemini can't be reached.
+    Failures are logged so they aren't invisible."""
     s = get_settings()
-    if not s.gemini_api_key or not image_bytes:
+    if not s.gemini_api_key:
+        raise GeminiUnavailable("not configured")
+    if not image_bytes:
         return None
     body = {
         "contents": [{
@@ -62,6 +76,7 @@ def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg")
         if r.status_code != 200:
             # Body carries Google's reason (bad key, quota, unknown model); never the key.
             log.warning("gemini %s for %r: %s", r.status_code, item_label, r.text[:300])
+            _check_reachable(r.status_code)
             return None
         parts = r.json()["candidates"][0]["content"]["parts"]
         text = next(p["text"] for p in parts if p.get("text") and not p.get("thought"))
@@ -70,8 +85,9 @@ def analyze_photo(image_bytes: bytes, item_label: str, mime: str = "image/jpeg")
             raise ValueError("not a JSON object")
     except httpx.HTTPError as e:
         log.warning("gemini request failed for %r: %s", item_label, type(e).__name__)
-        return None
-    except (KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
+        # `from None`: httpx errors embed the URL, which carries the API key.
+        raise GeminiUnavailable(type(e).__name__) from None
+    except (AttributeError, KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
         log.warning("gemini gave an unusable answer for %r: %r", item_label, e)
         return None
     defect = bool(out.get("defect"))
@@ -203,8 +219,11 @@ _VIDEO_PROMPT = (
 
 def _upload_video(data: bytes, mime: str) -> str | None:
     """Upload a video to the Gemini File API (resumable) and return its file_uri
-    once it is ACTIVE, else None. Videos exceed the 20 MB inline-request cap, so
-    they must go through the File API before generateContent can reference them."""
+    once it is ACTIVE, or None if Gemini rejects or can't process it. Raises
+    GeminiUnavailable if Gemini can't be reached.
+
+    Videos exceed the 20 MB inline-request cap, so they must go through the File
+    API before generateContent can reference them."""
     s = get_settings()
     try:
         start = httpx.post(
@@ -218,12 +237,14 @@ def _upload_video(data: bytes, mime: str) -> str | None:
         up = start.headers.get("x-goog-upload-url")
         if start.status_code != 200 or not up:
             log.warning("gemini file upload start failed: %s %s", start.status_code, start.text[:200])
+            _check_reachable(start.status_code)
             return None
         fin = httpx.post(up, headers={
             "Content-Length": str(len(data)), "X-Goog-Upload-Offset": "0",
             "X-Goog-Upload-Command": "upload, finalize"}, content=data, timeout=180)
         if fin.status_code != 200:
             log.warning("gemini file upload finalize failed: %s %s", fin.status_code, fin.text[:200])
+            _check_reachable(fin.status_code)
             return None
         f = fin.json().get("file") or {}
         name, uri, state = f.get("name"), f.get("uri"), f.get("state")
@@ -236,14 +257,17 @@ def _upload_video(data: bytes, mime: str) -> str | None:
                 return None
             time.sleep(3)
             g = httpx.get(f"{BASE}/{name}", params={"key": s.gemini_api_key}, timeout=20)
+            if g.status_code != 200:
+                log.warning("gemini file poll failed: %s %s", g.status_code, g.text[:200])
+                _check_reachable(g.status_code)
             fj = g.json()
             fj = fj.get("file", fj)  # GET may return the resource bare or wrapped
             state, uri = fj.get("state", state), fj.get("uri", uri)
         return uri if state == "ACTIVE" else None
     except httpx.HTTPError as e:
         log.warning("gemini file upload error: %s", type(e).__name__)
-        return None
-    except (KeyError, ValueError, TypeError) as e:
+        raise GeminiUnavailable(type(e).__name__) from None
+    except (AttributeError, KeyError, ValueError, TypeError) as e:
         log.warning("gemini file upload unusable response: %r", e)
         return None
 
@@ -251,9 +275,12 @@ def _upload_video(data: bytes, mime: str) -> str | None:
 def analyze_video(video_bytes: bytes, items: list[dict], mime: str = "video/mp4") -> dict | None:
     """Review a walk-around inspection video against the checklist. Returns a dict
     keyed by item key -> normalized finding ({defect, severity, description, seen,
-    matches}), or None if Gemini isn't configured or the call fails. Never raises."""
+    matches}), or None if Gemini responded but the clip or its answer is unusable.
+    Raises GeminiUnavailable if Gemini can't be reached."""
     s = get_settings()
-    if not s.gemini_api_key or not video_bytes:
+    if not s.gemini_api_key:
+        raise GeminiUnavailable("not configured")
+    if not video_bytes:
         return None
     file_uri = _upload_video(video_bytes, mime)
     if not file_uri:
@@ -272,6 +299,7 @@ def analyze_video(video_bytes: bytes, items: list[dict], mime: str = "video/mp4"
             params={"key": s.gemini_api_key}, json=body, timeout=120)
         if r.status_code != 200:
             log.warning("gemini video %s: %s", r.status_code, r.text[:300])
+            _check_reachable(r.status_code)
             return None
         parts = r.json()["candidates"][0]["content"]["parts"]
         text = next(p["text"] for p in parts if p.get("text") and not p.get("thought"))
@@ -281,8 +309,8 @@ def analyze_video(video_bytes: bytes, items: list[dict], mime: str = "video/mp4"
             raise ValueError("no items array")
     except httpx.HTTPError as e:
         log.warning("gemini video request failed: %s", type(e).__name__)
-        return None
-    except (KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
+        raise GeminiUnavailable(type(e).__name__) from None
+    except (AttributeError, KeyError, IndexError, StopIteration, TypeError, ValueError) as e:
         log.warning("gemini video gave an unusable answer: %r", e)
         return None
     valid = {it["key"] for it in items}
