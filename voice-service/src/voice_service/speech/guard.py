@@ -132,11 +132,12 @@ def backchannel(text: str) -> bool:
 
 
 # What a shop says while the agent says goodbye: nothing in it needs an answer. Anything
-# else over the goodbye ("Wait, don't record this") goes to the model.
+# else over the goodbye ("Wait, don't record this") goes to the model. No "no": it can be
+# a refusal ("No. No. No.").
 _CLOSINGS = {
     "bye", "bye-bye", "goodbye", "good", "thanks", "thank", "you", "too", "have", "a",
     "nice", "great", "day", "one", "night", "evening", "weekend", "take", "care", "see",
-    "ya", "later", "cheers", "alright", "all", "right", "ok", "okay", "sure", "no",
+    "ya", "later", "cheers", "alright", "all", "right", "ok", "okay", "sure",
     "problem", "you're", "welcome", "appreciate", "it", "same", "to", "likewise", "yes",
     "yeah", "yep", "mhm", "uh-huh", "talk", "soon", "will", "do", "then", "rahmat", "xayr",
 }  # fmt: skip

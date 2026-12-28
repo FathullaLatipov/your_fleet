@@ -436,8 +436,7 @@ class PhoneCall:
                 clock.extra["wait_ms"] = round((now - arrived) * 1000)
             self.transcript.append({"who": "caller", "text": final.text})
             if unclear(final.text, self.language):
-                if not closing(final.text):
-                    self._unanswered = True  # the model never sees these words
+                self._unanswered = True  # the model never sees these words ("No. No. No.")
                 clock.first_text = time.monotonic()
                 again = repeat_line(self.language, self.repeats)
                 self.transcript.append({"who": "agent", "text": again})

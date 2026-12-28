@@ -81,5 +81,6 @@ def test_closing_words_need_no_answer_but_a_request_does():
                  "Alright, take care.", "Mhm, bye-bye."):
         assert closing(text), text
     for text in ("Wait, please don't record this.", "Hold on, one more thing.",
-                 "Hello?", "", "...", "Delete that recording."):
+                 "Hello?", "", "...", "Delete that recording.", "No.", "No. No. No.",
+                 "No problem, bye."):
         assert not closing(text), text

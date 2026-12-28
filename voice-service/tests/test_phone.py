@@ -422,6 +422,19 @@ async def _ends_after_one_utterance(phone, brain, stt, seconds=0.5):
         return await call.stop()
 
 
+class NoNoNoStream(FakeStream):
+    def push(self, pcm):
+        before, self.pushed = self.pushed, self.pushed + len(pcm)
+        if before < 16000 <= self.pushed:
+            self.on_final(Final("No. No. No.", 0.1, 0.9))
+
+
+async def test_a_refusal_read_as_an_stt_repeat_loop_is_unheard(phone):
+    brain = HeardBrain()
+    row = await _ends_after_one_utterance(phone, brain, NoNoNoStream)
+    assert brain.heard == [] and row["unheard"] is True
+
+
 async def test_words_the_model_failed_to_answer_are_unheard(phone):
     row = await _ends_after_one_utterance(phone, FailingBrain(), FakeStream, 1.0)
     assert row["error"] and row["unheard"] is True
