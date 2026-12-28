@@ -463,13 +463,25 @@ class TestSubmitStoresPending:
         assert pti.result == "fail"
         assert "❌" in posts[0] and "Driver report" in posts[0]
 
-    @pytest.mark.parametrize("flag", ["defect", "skipped"])
-    def test_found_issue_with_a_flagged_part_adds_no_synthetic_item(
-            self, client, db, monkeypatch, tmp_path, flag):
+    def test_found_issue_with_only_a_skipped_part_keeps_the_driver_report(
+            self, client, db, monkeypatch, tmp_path):
+        from app.api import tg
+        posts = self._wire(monkeypatch, tmp_path)
+        _, pti = self._submit(client, db, "pend4@example.com", -9204, [
+            {"key": "front", "label": "Front", "status": "skipped"}], overall="found_issue")
+        assert [i["key"] for i in pti.items] == ["front", "__driver_report__"]
+        v = tg._verdict(pti, False)
+        assert [f["label"] for f in v.failing] == ["Driver report"]
+        assert "Front" in v.uncaptured and "Driver report" not in v.uncaptured
+        assert "Driver report" in posts[0]
+
+    def test_found_issue_with_a_real_defect_adds_no_synthetic_item(
+            self, client, db, monkeypatch, tmp_path):
         self._wire(monkeypatch, tmp_path)
-        _, pti = self._submit(client, db, f"pend4{flag}@example.com", -9204, [
-            {"key": "front", "label": "Front", "status": flag}], overall="found_issue")
-        assert [i["key"] for i in pti.items] == ["front"]
+        _, pti = self._submit(client, db, "pend6@example.com", -9206, [
+            {"key": "front", "label": "Front", "status": "defect"},
+            {"key": "gauges", "label": "Gauges", "status": "skipped"}], overall="found_issue")
+        assert [i["key"] for i in pti.items] == ["front", "gauges"]
 
     def test_report_returns_pending(self, client, db):
         from app.api.tg import report_sig

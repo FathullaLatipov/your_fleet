@@ -454,10 +454,10 @@ async def submit(background: BackgroundTasks,
     # The driver's own answer, for the response only: the stored verdict stays
     # "pending" until finalize_pti has run the gate.
     provisional = "fail" if (defects or data.get("overall") == "found_issue") else "pass"
-    # "Found an issue" with no part flagged must still fail the gate. Added after
+    # "Found an issue" with no defect flagged must still be recorded and fail. Added after
     # `defects`, so it opens no defect on the truck.
     if (data.get("overall") == "found_issue"
-            and not any(i["status"] in ("defect", "skipped") for i in norm)):
+            and not any(i["status"] == "defect" for i in norm)):
         norm.append({"key": DRIVER_REPORT_KEY, "label": "Driver report", "status": "defect",
                      "note": "Driver reported an issue.", "photos": []})
 
