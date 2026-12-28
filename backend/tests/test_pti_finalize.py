@@ -17,6 +17,14 @@ FLAT = {"defect": True, "severity": "major", "description": "flat <left> steer",
         "seen": "a flat tire", "matches": True}
 
 
+def _outage(*a, **kw):
+    raise gemini.GeminiUnavailable("down")
+
+
+def _rejected(*a, **kw):
+    return None  # Gemini answered, but could not use the media
+
+
 @pytest.fixture
 def posts(monkeypatch, tmp_path):
     """Captured chat posts; media lives in tmp_path and Gemini is 'configured'."""
@@ -25,8 +33,8 @@ def posts(monkeypatch, tmp_path):
     monkeypatch.setattr(tg, "get_settings", lambda: settings)
     monkeypatch.setattr(gemini, "is_configured", lambda: True)
     # Any call a test didn't stub behaves like an outage, never a network call.
-    monkeypatch.setattr(gemini, "analyze_photo", lambda *a, **kw: None)
-    monkeypatch.setattr(gemini, "analyze_video", lambda *a, **kw: None)
+    monkeypatch.setattr(gemini, "analyze_photo", _outage)
+    monkeypatch.setattr(gemini, "analyze_video", _outage)
     sent: list[tuple] = []
     monkeypatch.setattr(tgsvc, "make_client", lambda: object())
     monkeypatch.setattr(tgsvc, "post_result",
@@ -137,7 +145,7 @@ def test_finalize_gemini_unconfigured_fallback(client, db, monkeypatch, tmp_path
 def test_finalize_total_outage_does_not_mass_reshoot(client, db, tmp_path, posts, mode):
     u = _owner(client, db, f"fin4{mode}@example.com")
     make = _photo_pti if mode == "photo" else _video_pti
-    pti = make(db, u.id, tmp_path)  # every Gemini call returns None
+    pti = make(db, u.id, tmp_path)  # every Gemini call raises GeminiUnavailable
 
     tg.finalize_pti(pti.id)
 
@@ -146,6 +154,57 @@ def test_finalize_total_outage_does_not_mass_reshoot(client, db, tmp_path, posts
     assert "AI check unavailable" in posts[0][1]
     if mode == "video":
         assert pti.items == []  # nobody reviewed the parts, so none are recorded
+
+
+@pytest.mark.parametrize("mode", ["photo", "video"])
+def test_finalize_rejected_media_fails_closed(
+        client, db, monkeypatch, tmp_path, posts, mode):
+    """Gemini was reached but could use none of the media: no driver fallback."""
+    u = _owner(client, db, f"rej{mode}@example.com")
+    make = _photo_pti if mode == "photo" else _video_pti
+    pti = make(db, u.id, tmp_path)
+    monkeypatch.setattr(gemini, f"analyze_{mode}", _rejected)
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == len(KEYS)
+    assert all("ai" not in i for i in pti.items)
+    text = posts[0][1]
+    assert "Couldn't verify these parts" in text and "AI check unavailable" not in text
+    if mode == "video":
+        assert pti.items == []  # nothing was read, so nothing is attached
+
+
+def test_finalize_one_rejected_part_among_outages_fails_closed(
+        client, db, monkeypatch, tmp_path, posts):
+    """A single answer proves Gemini was reachable, so nothing falls back."""
+    u = _owner(client, db, "rej-mixed@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+
+    def fake(content, label, mime="image/jpeg"):
+        if content.decode() == KEYS[-1]:
+            return None
+        raise gemini.GeminiUnavailable("down")
+    monkeypatch.setattr(gemini, "analyze_photo", fake)
+
+    tg.finalize_pti(pti.id)
+
+    pti = _reload(db, pti)
+    assert pti.result == "fail" and pti.defect_count == len(KEYS)
+
+
+@pytest.mark.parametrize("mode", ["photo", "video"])
+def test_fill_reports_outage_without_raising(client, db, tmp_path, posts, caplog, mode):
+    u = _owner(client, db, f"out{mode}@example.com")
+    make = _photo_pti if mode == "photo" else _video_pti
+    pti = make(db, u.id, tmp_path)
+    fill = tg._fill_photo_ai if mode == "photo" else tg._fill_video_ai
+
+    with caplog.at_level("WARNING"):
+        assert fill(pti) is False
+
+    assert "GeminiUnavailable" in caplog.text and "down" not in caplog.text
 
 
 def test_finalize_gemini_crash_still_posts(client, db, monkeypatch, tmp_path, posts):

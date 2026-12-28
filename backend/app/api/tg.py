@@ -197,12 +197,14 @@ _MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": 
 
 def _fill_photo_ai(pti: PreTripInspection) -> bool:
     """Ask Gemini about each photographed item and attach its read to
-    `items[].ai`. True if at least one usable answer came back."""
+    `items[].ai`. True if Gemini was reached, even if it could use none of the
+    photos: those parts stay unconfirmed. False (outage, or nothing to send)
+    means only the driver's checklist is left."""
     media_root = Path(get_settings().media_dir)
     # Prompt labels come from our checklist only: the stored label is client
     # text and could steer the model that now gates the verdict.
     labels = {p["key"]: p["label"] for p in tg.PTI_ITEMS}
-    answered = False
+    reached = attached = False
     for it in pti.items or []:
         if it.get("status") == "defect":  # driver already flagged it
             continue
@@ -217,9 +219,14 @@ def _fill_photo_ai(pti: PreTripInspection) -> bool:
             mime = _MIME.get(fpath.suffix.lower().lstrip("."), "image/jpeg")
             try:
                 res = gemini.analyze_photo(content, label, mime)
+            except gemini.GeminiUnavailable as e:
+                log.warning("PTI photo review unavailable for %s: %s",
+                            pti.id, type(e).__name__)
+                continue
             except Exception as e:  # one bad call must not discard the other reads
                 log.error("PTI photo review failed for %s: %s", pti.id, type(e).__name__)
                 continue
+            reached = True
             if res is not None:
                 reads.append(res)
         # Keep the verdict even when it's clean, so the manager can see the
@@ -231,10 +238,10 @@ def _fill_photo_ai(pti: PreTripInspection) -> bool:
             worst = next((r for r in defects if r.get("severity") == "major"),
                          (defects or reads)[0])
             it["ai"] = {**worst, "matches": any(r.get("matches") for r in reads)}
-            answered = True
-    if answered:
+            attached = True
+    if attached:
         flag_modified(pti, "items")
-    return answered
+    return reached
 
 
 _VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime",
@@ -243,7 +250,8 @@ _VIDEO_MIME = {"mp4": "video/mp4", "mov": "video/quicktime",
 
 def _fill_video_ai(pti: PreTripInspection) -> bool:
     """Have Gemini review the walk-around clip against the checklist and attach
-    its reads to `items[].ai`. True if a usable answer came back."""
+    its reads to `items[].ai`. True if Gemini was reached, even if it could not
+    use the clip: then every part stays unconfirmed."""
     if not pti.video_path:
         return False
     fpath = Path(get_settings().media_dir) / pti.video_path.replace("/media/", "", 1)
@@ -252,9 +260,13 @@ def _fill_video_ai(pti: PreTripInspection) -> bool:
     except OSError:
         return False
     mime = _VIDEO_MIME.get(fpath.suffix.lower().lstrip("."), "video/mp4")
-    findings = gemini.analyze_video(content, tg.PTI_ITEMS, mime)
-    if not findings:
+    try:
+        findings = gemini.analyze_video(content, tg.PTI_ITEMS, mime)
+    except gemini.GeminiUnavailable as e:
+        log.warning("PTI video review unavailable for %s: %s", pti.id, type(e).__name__)
         return False
+    if findings is None:
+        return True
     # Build the full checklist so the report shows every part; attach the AI
     # read where Gemini had one. Status stays "ok" — a defect is only a
     # suggestion until the manager confirms it (same as photo mode). Parts the
