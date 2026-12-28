@@ -330,6 +330,33 @@ _finalized: set = set()
 _finalized_lock = threading.Lock()  # callers run on worker threads
 
 
+# Telegram rejects a longer message (4096) and post_result swallows the error,
+# which would silently drop the verdict.
+_MESSAGE_CAP = 4000
+_CUT_MARKER = "… full details in the report."
+
+
+def _tg_len(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2  # Telegram counts UTF-16 units
+
+
+def _cap_message(text: str, keep_last: int) -> str:
+    """Drop whole lines (never splitting a tag or entity) until `text` fits,
+    keeping the last `keep_last` lines."""
+    if _tg_len(text) <= _MESSAGE_CAP:
+        return text
+    lines = text.split("\n")
+    head, tail = lines[:-keep_last], lines[-keep_last:]
+    room = _MESSAGE_CAP - _tg_len("\n".join(["", *tail, _CUT_MARKER]))
+    kept: list[str] = []
+    for line in head:
+        room -= _tg_len(line) + 1
+        if room < 0:
+            break
+        kept.append(line)
+    return "\n".join([*kept, *tail, _CUT_MARKER])
+
+
 def finalize_pti(pti_id) -> None:
     """Background: AI-review an inspection, store the gated verdict and post it
     to the chat. At most once per inspection."""
@@ -337,10 +364,12 @@ def finalize_pti(pti_id) -> None:
         pti = db.get(PreTripInspection, pti_id)
         if pti is None:
             return
+        # A plain value: after a failed commit, reading pti.id raises.
+        key = pti.id
         with _finalized_lock:
-            if pti.id in _finalized:
+            if key in _finalized:
                 return
-            _finalized.add(pti.id)
+            _finalized.add(key)
         try:
             ai_ran = False
             if gemini.is_configured():
@@ -348,22 +377,24 @@ def finalize_pti(pti_id) -> None:
                 try:
                     ai_ran = fill(pti)
                 except Exception as e:  # never leave the driver without a verdict
-                    log.error("PTI AI review failed for %s: %s", pti.id, type(e).__name__)
+                    log.error("PTI AI review failed for %s: %s", key, type(e).__name__)
             v = _verdict(pti, ai_ran)
             pti.result, pti.defect_count = v.result, v.defect_count
             db.commit()
         except Exception:
             with _finalized_lock:
-                _finalized.discard(pti.id)  # nothing was posted: allow a retry
+                _finalized.discard(key)  # nothing was posted: allow a retry
             raise
         if not pti.chat_id:
             return
         try:
             summary, url = _result_link(pti.id, pti.unit_number, pti.driver_name,
                                         pti.inspection_type)
-            tg.post_result(tg.make_client(), pti.chat_id, f"{verdict_body(v)}\n{summary}", url)
+            # Always keep the DOT caveat (1 line, 2 without AI) and the summary.
+            text = _cap_message(f"{verdict_body(v)}\n{summary}", 2 if v.ai_ran else 3)
+            tg.post_result(tg.make_client(), pti.chat_id, text, url)
         except Exception as e:
-            log.error("PTI verdict post failed for %s: %s", pti.id, type(e).__name__)
+            log.error("PTI verdict post failed for %s: %s", key, type(e).__name__)
 
 
 def _float(v) -> float | None:

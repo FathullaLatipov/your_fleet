@@ -1,10 +1,12 @@
 """finalize_pti: Gemini review -> gated verdict -> one chat post."""
 import pytest
+from sqlalchemy.exc import DataError
 from app.api import tg
 from app.config import Settings
 from app.models import InspectionDefect, PreTripInspection
 from app.services import gemini
 from app.services import telegram as tgsvc
+from app.services.pti import Verdict
 from sqlalchemy import select
 from tests.test_api import client  # noqa: F401
 from tests.test_fleet import fleet_user
@@ -407,3 +409,51 @@ def test_finalize_error_logs_carry_no_secrets(
 
     assert str(pti.id) in caplog.text and "RuntimeError" in caplog.text
     assert "SECRET" not in caplog.text
+
+
+def test_finalize_commit_failure_reraises_and_allows_retry(
+        client, db, monkeypatch, tmp_path, posts):
+    u = _owner(client, db, "commit1@example.com")
+    pti = _photo_pti(db, u.id, tmp_path)
+    _photo_reads(monkeypatch, {})
+    # A result too long for the column makes the real commit fail and leaves the
+    # session needing a rollback.
+    too_long = Verdict(result="x" * 20, failing=[], uncaptured=[], defect_count=0, ai_ran=True)
+
+    with monkeypatch.context() as m:
+        m.setattr(tg, "pti_verdict", lambda *a, **kw: too_long)
+        with pytest.raises(DataError):
+            tg.finalize_pti(pti.id)
+    assert pti.id not in tg._finalized and posts == []
+
+    tg.finalize_pti(pti.id)
+
+    assert len(posts) == 1
+
+
+@pytest.mark.parametrize("ai_on", [True, False])
+def test_finalize_caps_long_message_on_a_line_boundary(
+        client, db, monkeypatch, tmp_path, posts, ai_on):
+    """Telegram rejects more than 4096 characters, which would drop the verdict."""
+    u = _owner(client, db, "cap1@example.com")
+    note = "<cracked> & leaking 🔧 " * 22  # ~500 chars, grows when escaped
+    flagged = {k: {"status": "defect", "note": note[:500]} for k in KEYS}
+    pti = _photo_pti(db, u.id, tmp_path, flagged, result="fail", defect_count=10)
+    monkeypatch.setattr(gemini, "is_configured", lambda: ai_on)
+    _photo_reads(monkeypatch, {})
+
+    tg.finalize_pti(pti.id)
+
+    text = posts[0][1]
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    assert text.endswith("\n… full details in the report.")
+    # Only whole lines: each one appears unchanged in the uncapped message.
+    pti = _reload(db, pti)
+    full = tg.verdict_body(tg.pti_verdict(pti.items, "photo", False)).split("\n")
+    lines = text.split("\n")
+    assert lines[0] == full[0] and lines[2] == full[2]
+    assert all(line in full for line in lines if line.startswith("• "))
+    # The DOT caveat and the unit/driver line survive the cut.
+    assert "not an official DOT inspection" in text.replace("Not an", "not an")
+    assert "<b>Pre-trip inspection done</b> — Unit #104" in text
+    assert text.count("<i>") == text.count("</i>") == 1
