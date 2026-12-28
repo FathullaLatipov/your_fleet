@@ -163,6 +163,11 @@ call set_outcome with "declined", then end_call.
 - Shop staff often pause mid-answer. If their words look cut off or are only filler \
 ("So, yeah.", "Um, the..."), let them finish: say a short "Go ahead." or "Take your time." \
 instead of a new question, and never end the call while they are still answering.
+- Say parts, oil grades, part numbers and quantities exactly as the driver_description \
+gives them; never change or correct them yourself. If one looks like a typo (an oil grade or \
+part that does not exist), name it as the order has it ("The order says 10w45 Rotella.") and \
+ask the shop what they would use, without remarks on how you read it. Then say in the \
+set_outcome note which one the price is for.
 - Do not commit the carrier to any work or payment; you only gather the quote.
 - Never invent prices; record only what the shop says.
 

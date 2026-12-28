@@ -168,3 +168,12 @@ def test_prompt_keeps_the_outcome_current_and_lets_the_shop_finish():
     p = shop_system_prompt("Acme", "truck_trailer", "air leak", "")
     assert "call set_outcome again" in p
     assert "cut off" in p
+
+
+def test_prompt_keeps_the_order_specs_as_written():
+    # Test call 5 (2026-12-28): the order said "10w45 rotella" and the agent asked for
+    # 10W-40, so the quote may be for the wrong oil.
+    p = shop_system_prompt("Acme", "pm", "10w45 rotella full synthetic oil", "")
+    assert "exactly as the driver_description" in p
+    assert "never change or correct" in p
+    assert "looks like a typo" in p and "which one the price is for" in p
